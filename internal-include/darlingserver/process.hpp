@@ -160,9 +160,6 @@ namespace DarlingServer {
 		bool _forkParentGone = false;
 		bool _startSuspended = false;
 		bool _spawnExec = false; // x86Sim: see setSpawnExec
-		// x86Sim: execs of a Darling image announced by a checkout and not yet ended by the new image's main-thread check-in
-		// or a failure report (see noteExecCheckout)
-		unsigned int _execsInFlight = 0;
 		bool _stoppedAtStart = false;
 		// execs announced at checkout and not yet completed by the new image's main-thread check-in
 		// or by a failure report (see noteExecCheckout)
