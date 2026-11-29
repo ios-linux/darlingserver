@@ -49,7 +49,7 @@
 
 static DarlingServer::Log processLog("process");
 
-DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int pipe, bool forkChild):
+DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
 	_architecture(architecture)
@@ -86,6 +86,17 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 			}
 
 			break;
+		}
+	}
+
+	if (forkChild && forkParentNSID > 0) {
+		// the process that called fork() may have died before this check-in, in which case the kernel
+		// already reports the container's reaper as the parent
+		if (auto maybeForker = processRegistry().lookupEntryByNSID(forkParentNSID)) {
+			parentProcess = *maybeForker;
+			_parentProcess = parentProcess;
+		} else {
+			_forkParentGone = true;
 		}
 	}
 
@@ -345,13 +356,11 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread) {
 	std::unique_lock lock(_rwlock);
 
-	// x86Sim: an exec'd image checks in on its main thread before it makes any other thread, so that check-in, and only
-	// that one, completes an exec announced at its checkout. Before, the exec pipe's hangup set a flag that the next
-	// check-in took as the exec; when the new image's main-thread check-in was handled before that hangup (the epoll
-	// thread drains every queued message first, and takes at most 16 events per wait), the flag outlived it and the
-	// image's first new thread's check-in ran this exec branch: it declared every other thread dead, the caller too,
-	// whose reply Thread::pushCallReply then dropped. That thread waited for ever in its check-in and its creator spun
-	// in mldr's __darling_thread_create (seen: SurfBoard's boot wedge on cov-vision, 2026-11-14).
+	// An exec'd image checks in on its main thread before creating any other thread, so that check-in, and only
+	// that one, completes an exec recorded at its checkout. Previously the exec pipe's hangup set a flag that the
+	// next check-in consumed; when the new image's main-thread check-in was handled first, the flag outlived it and
+	// a later thread's check-in ran this exec branch. That declared the other threads, including the caller, dead,
+	// leaving the later thread waiting for a reply that could never be delivered.
 	bool didExec = !isFork && fromMainThread && _execsInFlight > 0;
 
 	if (didExec) {
@@ -491,15 +500,20 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			setExecutablePath(parent->executablePath());
 			setExecutableUuid(parent->executableUuid());
 
-			{
-				// the parent may have died (or be dying) before we checked in;
-				// its fork-wait semaphore is gone then and there's no one left to wake up
-				std::shared_lock parentLock(parent->_rwlock);
-				if (parent->_dtapeForkWaitSemaphore) {
-					dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
+			// when the forking process was gone, the process above is only the reaper that inherited this child;
+			// it did not fork it and does not wait for it, so it must not be woken for it (its next fork() would
+			// return before that child has checked in and inherited its ports)
+			if (!_forkParentGone) {
+				{
+					// the parent may have died (or be dying) before we checked in;
+					// its fork-wait semaphore is gone then and there's no one left to wake up
+					std::shared_lock parentLock(parent->_rwlock);
+					if (parent->_dtapeForkWaitSemaphore) {
+						dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
+					}
 				}
+				parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
 			}
-			parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
 		}
 	}
 };

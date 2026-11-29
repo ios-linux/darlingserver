@@ -137,6 +137,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 			int lifetimePipe = -1;
 			bool forkChild = false;
+			Process::NSID forkParentNSID = 0;
 
 			if (header->number == dserver_callnum_checkin) {
 				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
@@ -145,10 +146,11 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 					checkinCall->body.lifetime_listener_pipe = -1;
 				}
 				forkChild = checkinCall->body.is_fork;
+				forkParentNSID = checkinCall->body.parent_pid;
 			}
 
 			try {
-				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), lifetimePipe, forkChild);
+				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), lifetimePipe, forkChild, forkParentNSID);
 			} catch (std::system_error e) {
 				return tmp;
 			}
@@ -495,7 +497,7 @@ void DarlingServer::Call::Checkout::processCall() {
 
 						auto replacingWithDarlingProcess = _body.executing_macho;
 
-						// x86Sim: recorded now, before the reply lets the client exec: the new image's main-thread check-in
+						// record it before the reply lets the client exec: the new image's main-thread check-in
 						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
 						if (replacingWithDarlingProcess) {
 							process->noteExecCheckout();
@@ -527,7 +529,7 @@ void DarlingServer::Call::Checkout::processCall() {
 									// treat it like death
 									process->notifyDead();
 								}
-								// x86Sim: a Darling image's exec was recorded at the checkout; its main-thread check-in
+								// a Darling image's exec was recorded at the checkout; its main-thread check-in
 								// completes it (it may have done so already)
 							} else {
 								// the execve failed (the old image goes on)

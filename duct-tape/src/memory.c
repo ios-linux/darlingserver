@@ -1071,16 +1071,22 @@ kern_return_t mach_memory_entry_access_tracking(ipc_port_t entry_port, int* acce
 	return KERN_NOT_SUPPORTED;
 };
 
+#ifndef VM_LEDGER_TAG_UNCHANGED
+#define VM_LEDGER_TAG_UNCHANGED ((int)-1) // newer SDKs; this tree's imported headers lack it
+#endif
+
 kern_return_t mach_memory_entry_ownership(ipc_port_t entry_port, task_t owner, int ledger_tag, int ledger_flags) {
 	// XNU moves the object's pages to `owner`'s ledger (footprint accounting). There are no ledgers here: validate as
 	// XNU does and succeed.
+	if (ledger_flags & ~VM_LEDGER_FLAGS) {
+		return KERN_INVALID_ARGUMENT;
+	}
 	if (!x86sim_is_named_entry(entry_port)) {
 		return KERN_INVALID_ARGUMENT;
 	}
-	// x86Sim: -1 is VM_LEDGER_TAG_UNCHANGED (newer XNU; not in this tree's headers): keep the tag, change the owner.
-	// MetadataUtilities' owned allocations (Spotlight's PlistBytes, searchd) pass it; KERN_INVALID_ARGUMENT left
-	// searchd with "no indexers" and every CSSearchableIndex call failed.
-	if (ledger_tag != VM_LEDGER_TAG_NONE && ledger_tag != -1 && (ledger_tag < 0 || ledger_tag > VM_LEDGER_TAG_MAX)) {
+	// VM_LEDGER_TAG_UNCHANGED (-1, defined in the public <mach/vm_statistics.h> of newer SDKs) keeps the tag and
+	// changes only the owner. MetadataUtilities' owned allocations (Spotlight's PlistBytes, searchd) pass it.
+	if (ledger_tag != VM_LEDGER_TAG_NONE && ledger_tag != VM_LEDGER_TAG_UNCHANGED && (ledger_tag < 0 || ledger_tag > VM_LEDGER_TAG_MAX)) {
 		return KERN_INVALID_ARGUMENT;
 	}
 	return KERN_SUCCESS;
@@ -1099,7 +1105,7 @@ kern_return_t mach_memory_entry_purgable_control(ipc_port_t entry_port, vm_purga
 };
 
 kern_return_t mach_memory_info(host_priv_t host, mach_zone_name_array_t* namesp, mach_msg_type_number_t* namesCntp, mach_zone_info_array_t* infop, mach_msg_type_number_t* infoCntp, mach_memory_info_array_t* memoryInfop, mach_msg_type_number_t* memoryInfoCntp) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// No zone allocator here; XNU answers this way when its zone info is unavailable to the caller.
 	if (host == HOST_NULL) {
 		return KERN_INVALID_HOST;
@@ -1108,7 +1114,7 @@ kern_return_t mach_memory_info(host_priv_t host, mach_zone_name_array_t* namesp,
 };
 
 kern_return_t mach_memory_object_memory_entry(host_t host, boolean_t internal, vm_size_t size, vm_prot_t permission, memory_object_t pager, ipc_port_t* entry_handle) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// There are no pagers (convert_port_to_memory_object() gives none); mach_make_memory_entry_64() makes entries.
 	if (host == HOST_NULL) {
 		return KERN_INVALID_HOST;
@@ -1121,7 +1127,7 @@ kern_return_t mach_memory_object_memory_entry(host_t host, boolean_t internal, v
 };
 
 kern_return_t mach_memory_object_memory_entry_64(host_t host, boolean_t internal, vm_object_offset_t size, vm_prot_t permission, memory_object_t pager, ipc_port_t* entry_handle) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// There are no pagers (convert_port_to_memory_object() gives none); mach_make_memory_entry_64() makes entries.
 	if (host == HOST_NULL) {
 		return KERN_INVALID_HOST;
@@ -1138,37 +1144,37 @@ void pmap_require(pmap_t pmap) {
 };
 
 kern_return_t vm_allocate_cpm(host_priv_t host_priv, vm_map_t map, vm_address_t* addr, vm_size_t size, int flags) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// XNU builds without VM_CPM answer KERN_FAILURE.
 	return KERN_FAILURE;
 };
 
 kern_return_t vm32_mapped_pages_info(vm_map_t map, page_address_array_t* pages, mach_msg_type_number_t* pages_count) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// XNU without MACH_VM_DEBUG.
 	return KERN_FAILURE;
 };
 
 kern_return_t vm32_region_info(vm_map_t map, vm32_offset_t address, vm_info_region_t* regionp, vm_info_object_array_t* objectsp, mach_msg_type_number_t* objectsCntp) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// XNU without MACH_VM_DEBUG.
 	return KERN_FAILURE;
 };
 
 kern_return_t vm32_region_info_64(vm_map_t map, vm32_offset_t address, vm_info_region_64_t* regionp, vm_info_object_array_t* objectsp, mach_msg_type_number_t* objectsCntp) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// XNU without MACH_VM_DEBUG.
 	return KERN_FAILURE;
 };
 
 memory_object_t convert_port_to_memory_object(mach_port_t port) {
-	// x86Sim: called by the mach_memory_object_memory_entry(_64) MIG routines for their pager argument; was
-	// dtape_stub_unsafe. There are no memory object (pager) ports here.
+	// called by the mach_memory_object_memory_entry(_64) MIG routines for their pager argument.
+	// There are no memory object (pager) ports here.
 	return MEMORY_OBJECT_NULL;
 };
 
 kern_return_t mach_vm_behavior_set(vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, vm_behavior_t new_behavior) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// The hints are only advice (Linux pages them as it likes); accepted after XNU's argument checks.
 	if (map == VM_MAP_NULL || start + size < start) {
 		return KERN_INVALID_ARGUMENT;
@@ -1801,7 +1807,7 @@ kern_return_t mach_vm_purgable_control(vm_map_t map, mach_vm_offset_t address, v
 };
 
 kern_return_t mach_vm_read_list(vm_map_t map, mach_vm_read_entry_t data_list, natural_t count) {
-	// x86Sim: guest-reachable through MIG (also vm32 read_list); was dtape_stub_unsafe. XNU's own body
+	// guest-reachable through MIG (also vm32 read_list). XNU's own body
 	// (xnu://7195.141.2/osfmk/vm/vm_user.c) on our vm_map_copyin / vm_map_copyout.
 	mach_msg_type_number_t i;
 	kern_return_t error;
@@ -2352,8 +2358,8 @@ kern_return_t mach_vm_remap_new_external(vm_map_t target_map, mach_vm_offset_t* 
 };
 
 kern_return_t mach_vm_wire_external(host_priv_t host_priv, vm_map_t map, mach_vm_offset_t start, mach_vm_size_t size, vm_prot_t access) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
-	// Nothing is paged out of a simulator's processes in a way they could notice, so wiring is accepted (as
+	// guest-reachable through MIG.
+	// Nothing is paged out of a guest's processes in a way they could notice, so wiring is accepted (as
 	// vm_map_wire_kernel and vm32__task_wire here) after XNU's checks.
 	if (host_priv == HOST_PRIV_NULL) {
 		return KERN_INVALID_HOST;
@@ -2365,7 +2371,7 @@ kern_return_t mach_vm_wire_external(host_priv_t host_priv, vm_map_t map, mach_vm
 };
 
 kern_return_t mach_zone_force_gc(host_t host) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	if (host == HOST_NULL) {
 		return KERN_INVALID_HOST;
 	}
@@ -2383,7 +2389,7 @@ kern_return_t mach_zone_get_zlog_zones(host_priv_t host, mach_zone_name_array_t*
 };
 
 kern_return_t mach_zone_info(host_priv_t host, mach_zone_name_array_t* namesp, mach_msg_type_number_t* namesCntp, mach_zone_info_array_t* infop, mach_msg_type_number_t* infoCntp) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// No zone allocator to describe.
 	if (host == HOST_NULL) {
 		return KERN_INVALID_HOST;
@@ -2392,7 +2398,7 @@ kern_return_t mach_zone_info(host_priv_t host, mach_zone_name_array_t* namesp, m
 };
 
 kern_return_t mach_zone_info_for_largest_zone(host_priv_t host, mach_zone_name_t* namep, mach_zone_info_t* infop) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// No zone allocator to describe.
 	if (host == HOST_NULL) {
 		return KERN_INVALID_HOST;
@@ -2401,7 +2407,7 @@ kern_return_t mach_zone_info_for_largest_zone(host_priv_t host, mach_zone_name_t
 };
 
 kern_return_t mach_zone_info_for_zone(host_priv_t host, mach_zone_name_t name, mach_zone_info_t* infop) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// No zone allocator to describe.
 	if (host == HOST_NULL) {
 		return KERN_INVALID_HOST;
@@ -2415,7 +2421,7 @@ kern_return_t vm_map_page_query_internal(vm_map_t target_map, vm_map_offset_t of
 };
 
 kern_return_t vm_map_purgable_control(vm_map_t map, vm_map_offset_t address, vm_purgable_t control, int* state) {
-	// x86Sim: reached from vm32 purgable_control (MIG); was dtape_stub_unsafe. Same answer as mach_vm_purgable_control().
+	// reached from vm32 purgable_control (MIG). Same answer as mach_vm_purgable_control().
 	return mach_vm_purgable_control(map, address, control, state);
 };
 
@@ -2445,7 +2451,7 @@ kern_return_t vm32__task_wire(vm_map_t map, boolean_t must_wire) {
 };
 
 kern_return_t vm32__map_exec_lockdown(vm_map_t map) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// guest-reachable through MIG.
 	// Nothing to lock down: accepted, as XNU does for a valid map.
 	if (map == VM_MAP_NULL) {
 		return KERN_INVALID_ARGUMENT;

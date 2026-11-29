@@ -156,13 +156,17 @@ namespace DarlingServer {
 		bool _scanSmaps(uintptr_t startAddress, uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
+		// a fork child whose forking process was gone when it checked in; no one waits for it in fork()
+		bool _forkParentGone = false;
 		bool _startSuspended = false;
 		bool _spawnExec = false; // x86Sim: see setSpawnExec
 		// x86Sim: execs of a Darling image announced by a checkout and not yet ended by the new image's main-thread check-in
 		// or a failure report (see noteExecCheckout)
 		unsigned int _execsInFlight = 0;
 		bool _stoppedAtStart = false;
-		bool _pendingReplacement = false;
+		// execs announced at checkout and not yet completed by the new image's main-thread check-in
+		// or by a failure report (see noteExecCheckout)
+		unsigned int _execsInFlight = 0;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -214,7 +218,13 @@ namespace DarlingServer {
 		using ID = pid_t;
 		using NSID = ID;
 
-		Process(ID id, NSID nsid, Architecture architecture, int pipe = -1, bool forkChild = false);
+		/**
+		 * `forkParentNSID` is, for a fork child, the container PID of the process that called fork(), as the child saw it
+		 * before the fork. The child may check in after that process has died, when the kernel has already made the
+		 * child the reaper's, so the parent recorded here is the one the child names rather than the one the kernel
+		 * reports. Zero means the caller does not know it.
+		 */
+		Process(ID id, NSID nsid, Architecture architecture, int pipe = -1, bool forkChild = false, NSID forkParentNSID = 0);
 		Process(KernelProcessConstructorTag tag);
 		~Process();
 
@@ -257,9 +267,9 @@ namespace DarlingServer {
 		 * main thread; only such a check-in can be the one an exec'd image makes.
 		 */
 		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
-		// x86Sim: an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
+		// an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
 		void noteExecCheckout();
-		// x86Sim: an execve announced by noteExecCheckout() failed (its exec pipe got the failure byte)
+		// an execve announced by noteExecCheckout() failed (its exec pipe got the failure byte)
 		void noteExecFailed();
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
