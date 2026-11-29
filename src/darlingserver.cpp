@@ -596,6 +596,38 @@ static void perma_drop_privileges(uid_t uid, gid_t gid) {
 	}
 };
 
+// Rootless: the user namespace maps the user to its root (0), so that darlingserver has the capabilities for its
+// mounts and PID namespace; there was no drop, and every program in the container ran as uid 0 (launchd's per-user
+// domain user/0, WebKit's script evaluation into a content world and Siri's first press never answering, ...).
+// launchd goes into a user namespace of its own that maps the user's ids onto that root, so that the container's
+// programs run as the user's ids with no capabilities, as in Root mode after its drop. Files keep their owners:
+// what is uid 0 here (the user, outside) is the user's uid in there.
+static void enter_user_ids_namespace(uid_t uid, gid_t gid) {
+	char map[64];
+	auto write_file = [](const char* path, const char* text) {
+		int fd = open(path, O_WRONLY | O_CLOEXEC);
+		size_t n = strlen(text);
+		bool ok = fd >= 0 && write(fd, text, n) == (ssize_t) n;
+		if (fd >= 0) close(fd);
+		return ok;
+	};
+	if (unshare(CLONE_NEWUSER) != 0) {
+		fprintf(stderr, "Cannot create the user namespace for the container's programs: %s\n", strerror(errno));
+		exit(1);
+	}
+	snprintf(map, sizeof(map), "%u 0 1\n", (unsigned) uid);
+	bool ok = write_file("/proc/self/setgroups", "deny\n") || errno == ENOENT;
+	if (ok) {
+		char gmap[64];
+		snprintf(gmap, sizeof(gmap), "%u 0 1\n", (unsigned) gid);
+		ok = write_file("/proc/self/gid_map", gmap) && write_file("/proc/self/uid_map", map);
+	}
+	if (!ok || getuid() != uid || getgid() != gid) {
+		fprintf(stderr, "Cannot map your user into the container's user namespace: %s\n", strerror(errno));
+		exit(1);
+	}
+};
+
 static void regain_privileges() {
 	if (!runningAsRoot()) {
 		return;
@@ -1398,8 +1430,12 @@ int main(int argc, char** argv) {
 		close(mergedFd);
 		close(prefixFd);
 
-		// drop our privileges now
-		perma_drop_privileges(originalUID, originalGID);
+		// drop our privileges now (Rootless: the user's ids in a user namespace of launchd's own)
+		if (runMode == DarlingServer::RunMode::Mode::Rootless) {
+			enter_user_ids_namespace(originalUID, originalGID);
+		} else {
+			perma_drop_privileges(originalUID, originalGID);
+		}
 		prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
 		umask(userUmask);
 		struct rlimit launchd_core_limit = guestCoreLimit(core_limit);
