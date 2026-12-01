@@ -3566,8 +3566,26 @@ ipc_kmsg_copyin_ool_descriptor(
 		 * NOTE: A virtual copy is OK if the original is being
 		 * deallocted, even if a physical copy was requested.
 		 */
+#ifdef __DARLING__
+		/*
+		 * x86Sim: removing the sender's memory takes a server-to-client call into the sender (an munmap), one
+		 * more round trip per out-of-line buffer. A sender that asked for it (DSERVER_MACH_SEND_CLIENT_FREES_OOL, see
+		 * mach_msg_overwrite_trap()) unmaps these pages itself once the RPC returns, at once and as XNU does: the
+		 * whole pages of the range, whenever the copyin succeeded.
+		 */
+		boolean_t src_destroy = dealloc;
+		if (src_destroy && map != kernel_map && map != ipc_kernel_map) {
+			dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
+			if (dthread != NULL && dthread->client_frees_ool) {
+				src_destroy = FALSE;
+			}
+		}
+		kern_return_t kr = vm_map_copyin(map, addr,
+		    (vm_map_size_t)length, src_destroy, copy);
+#else
 		kern_return_t kr = vm_map_copyin(map, addr,
 		    (vm_map_size_t)length, dealloc, copy);
+#endif /* __DARLING__ */
 		if (kr != KERN_SUCCESS) {
 			*mr = (kr == KERN_RESOURCE_SHORTAGE) ?
 			    MACH_MSG_VM_KERNEL :

@@ -68,6 +68,13 @@ struct dtape_thread {
 	// set by mach_msg_overwrite_trap() for a receive-only call; consumed by mach_msg_receive_results(),
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
+	// x86Sim: set by mach_msg_overwrite_trap() while it copies in a message whose sender frees its own out-of-line
+	// memory (DSERVER_MACH_SEND_CLIENT_FREES_OOL): ipc_kmsg_copyin_ool_descriptor() then leaves the sender's memory mapped
+	bool client_frees_ool;
+	// x86Sim: the message of the mach_msg_overwrite_trap() call in progress was copied in with the memory left to the
+	// sender; the call's result, whether it ends in that function or in a blocked receive's continuation
+	// (thread_syscall_return()), carries DSERVER_MACH_MSG_OOL_COPIED_IN
+	bool ool_copied_in;
 	// a message this thread had already dequeued when mapping its out-of-line memory was interrupted by a signal.
 	// the restarted receive on the same port or port set (`pending_receive_object`, referenced) gets it
 	struct ipc_kmsg* pending_receive_kmsg;
