@@ -2,6 +2,7 @@
 #include <darlingserver/duct-tape.h>
 #include <darlingserver/duct-tape/task.h>
 #include <darlingserver/duct-tape/thread.h>
+#include <darlingserver/rpc-supplement.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
 #include <darlingserver/duct-tape/log.h>
 #include <darlingserver/duct-tape/psynch.h>
@@ -903,6 +904,14 @@ void thread_set_thread_name(thread_t xthread, const char* name) {
 
 __attribute__((noreturn))
 void thread_syscall_return(kern_return_t ret) {
+	// x86Sim: a blocked receive of a mach_msg_overwrite_trap() call ends here (see dtape_thread_t's ool_copied_in)
+	dtape_thread_t* ool_dthread = dtape_thread_for_xnu_thread(current_thread());
+	if (ool_dthread != NULL && ool_dthread->ool_copied_in) {
+		ool_dthread->ool_copied_in = false;
+		if ((int)ret >= 0) {
+			ret |= DSERVER_MACH_MSG_OOL_COPIED_IN;
+		}
+	}
 	dtape_hooks->current_thread_syscall_return(ret);
 	__builtin_unreachable();
 };
