@@ -29,6 +29,7 @@
 #include <kern/cs_blobs.h>
 
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <utility> // x86Sim
 #include <vector> // x86Sim
@@ -395,7 +396,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 
 		// the old `/proc/<pid>/maps` and smaps descriptors refer to the address space that the exec replaced
 		_closeMapsDescriptor();
-		_closeSmapsDescriptor();
+		// a smaps scan may be running beside the call loop with the cursor locked; it is dropped at the next lookup
+		_smapsStale = true;
 
 		// replace the old task with a new task that inherits from it
 		auto oldTask = _dtapeTask;
@@ -828,29 +830,6 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
 	return info;
 };
 
-// x86Sim: /proc/<pid>/maps is parsed by hand, not with std::regex. mach_make_memory_entry (every xpc_shmem, e.g.
-// MTLSimDriver's command-buffer segments) and the memfd-for-region RPC look a region up here, and a simulator process
-// has thousands of mappings: matching a regex against every line took ~75% of darlingserver's worker thread during
-// CoreAnimation animations, which capped the frame rate. Only the line holding the address is parsed in full.
-// Fields: start-end perms offset dev inode [path] (the path tells anonymous shared memory from file mappings).
-static bool parseHex(const char*& p, const char* end, uintptr_t& out) {
-	const char* start = p;
-	uintptr_t v = 0;
-	for (; p < end; ++p) {
-		char c = *p;
-		unsigned d;
-		if (c >= '0' && c <= '9') d = c - '0';
-		else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-		else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-		else break;
-		v = (v << 4) | d;
-	}
-	out = v;
-	return p != start;
-}
-static void skipSpaces(const char*& p, const char* end) { while (p < end && (*p == ' ' || *p == '\t')) ++p; }
-static const char* skipField(const char* p, const char* end) { while (p < end && *p != ' ' && *p != '\t') ++p; return p; }
-
 // parses the "start-end perms offset" prefix of a `/proc/<pid>/maps` line
 static bool parseMapsLine(const std::string& line, uintptr_t& start, uintptr_t& end, char (&perms)[8], uintptr_t& offset) {
 	unsigned long long startValue = 0;
@@ -870,11 +849,27 @@ static bool parseMapsLine(const std::string& line, uintptr_t& start, uintptr_t& 
 };
 
 // runs PROCMAP_QUERY on a `/proc/<pid>/maps` descriptor; returns 0 or an errno value
-static int procmapQuery(int mapsFd, uint64_t address, uint64_t flags, struct procmap_query& query) {
+static int procmapQuery(int mapsFd, uint64_t address, uint64_t flags, struct procmap_query& query, char* name = nullptr, size_t nameSize = 0) {
 	memset(&query, 0, sizeof(query));
 	query.size = sizeof(query);
 	query.query_flags = flags;
 	query.query_addr = address;
+	if (name) {
+		// x86Sim: a name longer than the buffer fails with ENAMETOOLONG; only its start is wanted, so ask again without it
+		query.vma_name_addr = (uintptr_t)name;
+		query.vma_name_size = nameSize;
+		if (ioctl(mapsFd, PROCMAP_QUERY, &query) == 0) {
+			return 0;
+		}
+		if (errno != ENAMETOOLONG) {
+			return errno;
+		}
+		name[0] = '\0';
+		memset(&query, 0, sizeof(query));
+		query.size = sizeof(query);
+		query.query_flags = flags;
+		query.query_addr = address;
+	}
 	return (ioctl(mapsFd, PROCMAP_QUERY, &query) == 0) ? 0 : errno;
 };
 
@@ -895,6 +890,10 @@ static int procmapProtection(uint64_t vmaFlags) {
 // set once the running kernel turns out not to support PROCMAP_QUERY
 static std::atomic<bool> procmapQueryUnsupported(false);
 
+// the lowest address of the only mappings PROCMAP_QUERY leaves out: the x86_64 gate area ("[vsyscall]", at
+// 0xffffffffff600000), which `/proc/<pid>/maps` lists above everything a task can map
+static constexpr uintptr_t procmapGateAreaLowest = static_cast<uintptr_t>(1) << (sizeof(uintptr_t) * 8 - 1);
+
 void DarlingServer::Process::_closeMapsDescriptor() {
 	std::unique_lock lock(_mapsMutex);
 	if (_mapsFd >= 0) {
@@ -906,12 +905,14 @@ void DarlingServer::Process::_closeMapsDescriptor() {
 //
 // Looks up the VMA that covers `address` (or, with `coveringOrNext`, the first one above it) with PROCMAP_QUERY.
 //
-// Returns false if the lookup found nothing or could not be done at all; the caller then parses the text of
-// `/proc/<pid>/maps`, which also lists the gate area ("[vsyscall]") that PROCMAP_QUERY does not report.
+// Returns `found` with the region, `absent` if the kernel says no region covers (or follows) the address, or
+// `unavailable` if the lookup could not be done at all. The caller parses the text of `/proc/<pid>/maps` for
+// `unavailable`, and for `absent` only where that text lists more: the gate area ("[vsyscall]") that PROCMAP_QUERY
+// does not report.
 //
-bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset) const {
+DarlingServer::Process::RegionQuery DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device, uint64_t* inode, bool* anonShared) const {
 	if (procmapQueryUnsupported.load(std::memory_order_relaxed)) {
-		return false;
+		return RegionQuery::unavailable;
 	}
 
 	std::unique_lock lock(_mapsMutex);
@@ -923,13 +924,15 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
 		if (_mapsFd < 0) {
 			_mapsFd = open(("/proc/" + std::to_string(_pid) + "/maps").c_str(), O_RDONLY | O_CLOEXEC);
 			if (_mapsFd < 0) {
-				return false;
+				return RegionQuery::unavailable;
 			}
 			fresh = true;
 		}
 
 		struct procmap_query query;
-		int error = procmapQuery(_mapsFd, address, coveringOrNext ? PROCMAP_QUERY_COVERING_OR_NEXT_VMA : 0, query);
+		// x86Sim: the name tells shared anonymous memory (a shmem object Linux names "/dev/zero (deleted)")
+		char name[32];
+		int error = procmapQuery(_mapsFd, address, coveringOrNext ? PROCMAP_QUERY_COVERING_OR_NEXT_VMA : 0, query, anonShared ? name : nullptr, sizeof(name));
 
 		if (error == 0) {
 			start = query.vma_start;
@@ -937,11 +940,20 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
 			protection = procmapProtection(query.vma_flags);
 			shared = (query.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
 			offset = query.vma_offset;
-			return true;
+			if (device) {
+				*device = ((uint64_t)query.dev_major << 32) | query.dev_minor;
+			}
+			if (inode) {
+				*inode = query.inode;
+			}
+			if (anonShared) {
+				*anonShared = shared && query.vma_name_size > 0 && strncmp(name, "/dev/zero", 9) == 0;
+			}
+			return RegionQuery::found;
 		}
 
 		if (error == ENOENT) {
-			return false;
+			return RegionQuery::absent;
 		}
 
 		close(_mapsFd);
@@ -950,15 +962,15 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
 		// ENOTTY: the kernel predates PROCMAP_QUERY; EINVAL on a fresh descriptor: it rejects this layout of the query
 		if (error == ENOTTY || (fresh && error == EINVAL)) {
 			procmapQueryUnsupported.store(true, std::memory_order_relaxed);
-			return false;
+			return RegionQuery::unavailable;
 		}
 
 		if (fresh) {
-			return false;
+			return RegionQuery::unavailable;
 		}
 	}
 
-	return false;
+	return RegionQuery::unavailable;
 };
 
 void DarlingServer::Process::_closeSmapsDescriptor() {
@@ -1056,12 +1068,24 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 		return false;
 	}
 
-	uint64_t privateKiB = 0;
-	uint64_t sharedKiB = 0;
-	bool found = false;
+	struct Counts {
+		uint64_t privateKiB = 0;
+		uint64_t sharedKiB = 0;
+		bool found = false;
+	};
+	auto counts = std::make_shared<Counts>();
 
-	{
+	// the kernel walks the page tables of a mapping to count its pages for smaps, which takes long for big mappings
+	Thread::runBlocking([this, keepAlive = shared_from_this(), startAddress, counts]() {
 		std::unique_lock lock(_smapsMutex);
+
+		if (_smapsStale.exchange(false)) {
+			// an exec replaced the address space that the cursor reads
+			if (_smaps.fd >= 0) {
+				close(_smaps.fd);
+			}
+			_smaps = SmapsCursor();
+		}
 
 		// Reading on from where the previous call stopped serves a walk over the mappings in ascending order.
 		// Anything else (an earlier mapping, the same mapping again, a mapping that was not found) starts reading the
@@ -1078,16 +1102,16 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 		};
 
 		if (!resumable && !restart()) {
-			return false;
+			return;
 		}
 
-		bool readable = _scanSmaps(startAddress, privateKiB, sharedKiB, found);
+		bool readable = _scanSmaps(startAddress, counts->privateKiB, counts->sharedKiB, counts->found);
 
-		if (!found && resumable) {
+		if (!counts->found && resumable) {
 			if (!restart()) {
-				return false;
+				return;
 			}
-			readable = _scanSmaps(startAddress, privateKiB, sharedKiB, found);
+			readable = _scanSmaps(startAddress, counts->privateKiB, counts->sharedKiB, counts->found);
 		}
 
 		if (!readable) {
@@ -1095,15 +1119,15 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 			close(_smaps.fd);
 			_smaps = SmapsCursor();
 		}
-	}
+	});
 
-	if (!found) {
+	if (!counts->found) {
 		return false;
 	}
 
 	const uint64_t pageKiB = sysconf(_SC_PAGESIZE) / 1024;
-	privatePages = privateKiB / pageKiB;
-	sharedPages = sharedKiB / pageKiB;
+	privatePages = counts->privateKiB / pageKiB;
+	sharedPages = counts->sharedKiB / pageKiB;
 	return true;
 };
 
@@ -1113,127 +1137,93 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	}
 
 	MemoryRegionInfo info = {};
-	std::string path = "/proc/" + std::to_string(_pid) + "/maps";
-	int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-	if (fd < 0) {
-		processLog.warning() << *this << ": can't open \"" << path << "\"" << processLog.endLog;
-		throw std::system_error(EFAULT, std::generic_category());
-	}
+	uintptr_t endAddress;
 
-	// x86Sim: ask the kernel for the one VMA (PROCMAP_QUERY, Linux 6.11+) instead of reading and parsing the
-	// whole maps file (a 256 KB buffer and thousands of lines per call; 5-9% of darlingserver while scrolling,
-	// called for every out-of-line memory and memory entry); older kernels fall through to the parser
-	{
-		static bool noQuery = false;
-		if (!noQuery) {
-			char name[4096];
-			struct procmap_query q;
-			memset(&q, 0, sizeof(q));
-			q.size = sizeof(q);
-			q.query_addr = address;
-			q.query_flags = 0; // the VMA covering the address
-			q.vma_name_addr = (uintptr_t)name;
-			q.vma_name_size = sizeof(name);
-			if (ioctl(fd, PROCMAP_QUERY, &q) == 0) {
-				close(fd);
-				info.startAddress = q.vma_start;
-				info.pageCount = (q.vma_end - q.vma_start) / sysconf(_SC_PAGESIZE);
-				info.mapOffset = q.vma_offset;
-				info.protection = 0;
-				if (q.vma_flags & PROCMAP_QUERY_VMA_READABLE) info.protection |= PROT_READ;
-				if (q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) info.protection |= PROT_WRITE;
-				if (q.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE) info.protection |= PROT_EXEC;
-				info.shared = (q.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
-				info.device = ((uint64_t)q.dev_major << 32) | q.dev_minor;
-				info.inode = q.inode;
-				info.anonShared = info.shared && q.vma_name_size > 0 && strncmp(name, "/dev/zero", 9) == 0;
-				return info;
-			}
-			if (errno == ENOTTY || errno == EINVAL) {
-				noQuery = true;
-			} else if (errno == ENOENT) {
-				close(fd);
-				processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
+	switch (_queryRegion(address, false, info.startAddress, endAddress, info.protection, info.shared, info.mapOffset, &info.device, &info.inode, &info.anonShared)) {
+		case RegionQuery::found:
+			info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
+			return info;
+
+		case RegionQuery::absent:
+			// Callers look up holes on purpose (a region walk asks for the address where the previous region ended, and
+			// the lookup then goes on with the next region). The kernel has just said nothing maps the address, so
+			// reading the whole `/proc/<pid>/maps` text to confirm that would cost time in proportion to the number of
+			// mappings, with the server's call loop waiting for it. Only the gate area, which sits in the top half of
+			// the address space and which PROCMAP_QUERY does not report, can still be found in the text.
+			if (address < procmapGateAreaLowest) {
 				throw std::system_error(EFAULT, std::generic_category());
 			}
-		}
+			break;
+
+		case RegionQuery::unavailable:
+			break;
 	}
 
-	// read in chunks; a line split across two reads is carried over
-	std::vector<char> buf(256 * 1024);
-	size_t have = 0;
-	bool eof = false;
-	bool found = false;
+	// the kernel writes the text of every mapping before the one we look for, which takes long for a task with many mappings
+	auto listed = std::make_shared<std::optional<MemoryRegionInfo>>();
+	Thread::runBlocking([this, keepAlive = shared_from_this(), address, listed]() {
+		MemoryRegionInfo info = {};
+		uintptr_t endAddress;
+		std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
+		std::string line;
 
-	while (!found) {
-		if (!eof) {
-			ssize_t n = read(fd, buf.data() + have, buf.size() - have);
-			if (n < 0) {
-				if (errno == EINTR) continue;
-				break;
-			}
-			if (n == 0) eof = true;
-			have += n;
-		}
-		const char* p = buf.data();
-		const char* end = p + have;
-		const char* lineEnd;
-		while (p < end && ((lineEnd = (const char*)memchr(p, '\n', end - p)) || eof)) {
-			if (!lineEnd) lineEnd = end;
-			const char* q = p;
-			uintptr_t start, stop;
-			if (!parseHex(q, lineEnd, start) || q >= lineEnd || *q++ != '-' || !parseHex(q, lineEnd, stop)) {
+		while (std::getline(file, line)) {
+			char perms[8];
+			uintptr_t mapOffset;
+
+			if (!parseMapsLine(line, info.startAddress, endAddress, perms, mapOffset)) {
 				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
-			} else if (stop > address && start <= address) {
-				skipSpaces(q, lineEnd);
-				const char* perms = q;
-				q = skipField(q, lineEnd);
-				std::string_view permsView(perms, q - perms);
-				skipSpaces(q, lineEnd);
-				uintptr_t offset = 0;
-				parseHex(q, lineEnd, offset);
-				skipSpaces(q, lineEnd);
-				// device, "major:minor" in hex (the form dtape_hook_fd_identity uses: major << 32 | minor)
-				uintptr_t devMajor = 0, devMinor = 0;
-				parseHex(q, lineEnd, devMajor);
-				if (q < lineEnd && *q == ':') { ++q; parseHex(q, lineEnd, devMinor); }
-				q = skipField(q, lineEnd);
-				skipSpaces(q, lineEnd);
-				uint64_t inode = 0;
-				while (q < lineEnd && *q >= '0' && *q <= '9') inode = inode * 10 + (*q++ - '0');
-				skipSpaces(q, lineEnd);
-				std::string_view pathView(q, lineEnd - q);
-
-				info.startAddress = start;
-				info.pageCount = (stop - start) / sysconf(_SC_PAGESIZE);
-				info.mapOffset = offset;
-				info.protection = 0;
-				if (permsView.find('r') != std::string_view::npos) info.protection |= PROT_READ;
-				if (permsView.find('w') != std::string_view::npos) info.protection |= PROT_WRITE;
-				if (permsView.find('x') != std::string_view::npos) info.protection |= PROT_EXEC;
-				info.shared = permsView.find('s') != std::string_view::npos;
-				info.device = ((uint64_t)devMajor << 32) | devMinor;
-				info.inode = inode;
-				// x86Sim: shared anonymous memory is a shmem object Linux names "/dev/zero (deleted)"
-				info.anonShared = info.shared && pathView.rfind("/dev/zero", 0) == 0;
-				found = true;
-				break;
+				continue;
 			}
-			p = lineEnd < end ? lineEnd + 1 : end;
+
+			if (endAddress <= address || info.startAddress > address) {
+				continue;
+			}
+
+			info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
+
+			info.mapOffset = mapOffset;
+
+			info.protection = 0;
+
+			if (strchr(perms, 'r')) {
+				info.protection |= PROT_READ;
+			}
+			if (strchr(perms, 'w')) {
+				info.protection |= PROT_WRITE;
+			}
+			if (strchr(perms, 'x')) {
+				info.protection |= PROT_EXEC;
+			}
+
+			info.shared = strchr(perms, 's') != nullptr;
+
+			// the "major:minor inode" fields that follow the offset
+			unsigned int deviceMajor = 0;
+			unsigned int deviceMinor = 0;
+			unsigned long long inode = 0;
+			if (sscanf(line.c_str(), "%*x-%*x %*s %*x %x:%x %llu", &deviceMajor, &deviceMinor, &inode) == 3) {
+				info.device = ((uint64_t)deviceMajor << 32) | deviceMinor;
+				info.inode = inode;
+			}
+
+			// x86Sim: shared anonymous memory is a shmem object Linux names "/dev/zero (deleted)"
+			int pathStart = 0;
+			sscanf(line.c_str(), "%*x-%*x %*s %*x %*x:%*x %*u %n", &pathStart);
+			info.anonShared = info.shared && pathStart > 0 && line.compare(pathStart, 9, "/dev/zero") == 0;
+
+			*listed = info;
+			return;
 		}
-		if (found || eof) break;
-		// keep the partial line
-		have = end - p;
-		memmove(buf.data(), p, have);
-		if (have == buf.size()) buf.resize(buf.size() * 2);
-	}
-	close(fd);
 
-	if (found) {
-		return info;
+		// here, while we hold a reference: the process may be gone by the time the call is resumed
+		processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
+	});
+
+	if (*listed) {
+		return **listed;
 	}
 
-	processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
 	throw std::system_error(EFAULT, std::generic_category());
 };
 
@@ -1490,39 +1480,44 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 		uint64_t offset;
 
 		// the VMA covering or following `address + 1`; if that one starts at or below `address`, the next region follows it
-		bool found = _queryRegion(address + 1, true, start, end, protection, shared, offset);
+		bool found = _queryRegion(address + 1, true, start, end, protection, shared, offset) == RegionQuery::found;
 		if (found && start <= address) {
-			found = _queryRegion(end, true, start, end, protection, shared, offset);
+			found = _queryRegion(end, true, start, end, protection, shared, offset) == RegionQuery::found;
 		}
 		if (found) {
 			return start;
 		}
 	}
 
-	std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
-	std::string line;
+	// see memoryRegionInfo()
+	auto next = std::make_shared<uintptr_t>(0);
+	Thread::runBlocking([this, keepAlive = shared_from_this(), address, next]() {
+		std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
+		std::string line;
 
-	while (std::getline(file, line)) {
-		uintptr_t startAddress;
-		uintptr_t endAddress;
-		uintptr_t mapOffset;
-		char perms[8];
+		while (std::getline(file, line)) {
+			uintptr_t startAddress;
+			uintptr_t endAddress;
+			uintptr_t mapOffset;
+			char perms[8];
 
-		if (!parseMapsLine(line, startAddress, endAddress, perms, mapOffset)) {
-			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
-			continue;
+			if (!parseMapsLine(line, startAddress, endAddress, perms, mapOffset)) {
+				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+				continue;
+			}
+
+			if (startAddress <= address) {
+				continue;
+			}
+
+			// /proc/<pid>/maps is sorted in ascending order, so as soon as we find a line with a starting address greater than `address`, that's the next region
+
+			*next = startAddress;
+			return;
 		}
+	});
 
-		if (startAddress <= address) {
-			continue;
-		}
-
-		// /proc/<pid>/maps is sorted in ascending order, so as soon as we find a line with a starting address greater than `address`, that's the next region
-
-		return startAddress;
-	}
-
-	return 0;
+	return *next;
 };
 
 void DarlingServer::Process::notifyDead() {
