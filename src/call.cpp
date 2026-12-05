@@ -91,7 +91,7 @@ static void x86sim_rpcstats_tick(unsigned number) {
 		if (was) {
 			FILE* f = fopen(logPath.c_str(), "a");
 			if (f) {
-				fprintf(f, "t=%lld calls", (long long)sec);
+				fprintf(f, "t=%lld pid=%d calls", (long long)sec, (int)getpid());
 				for (int i = 0; i < 512; i++) { uint64_t c = x86sim_calls[i].exchange(0); if (c) fprintf(f, " %d:%llu", i, (unsigned long long)c); }
 				fprintf(f, " | shapes");
 				for (int i = 0; i < 10; i++) fprintf(f, " %llu", (unsigned long long)x86sim_shapes[i].exchange(0));
