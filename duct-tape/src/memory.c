@@ -379,13 +379,25 @@ void dtape_memory_sweep_tick(void) {
 	if (now - last < DTAPE_SWEEP_TICK_NS || !__atomic_compare_exchange_n(&last_tick, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 		return;
 	}
+	// x86Sim (#207): the prune can suspend this microthread (on a kernel without PROCMAP_QUERY, the region lookup
+	// reads /proc/<pid>/maps off the call loop), so the list lock is not held across it: dtape_vm_map_create takes it
+	// on the server's main thread, which has no microthread and spins until the lock is free, and the call loop that
+	// would resume us is that thread. A reference to the task keeps the map and its process alive instead.
+	dtape_task_t* task = NULL;
 	dtape_mutex_lock(&all_maps_lock);
 	vm_map_t map = sweep_cursor ? sweep_cursor : all_maps;
 	if (map) {
 		sweep_cursor = map->all_next;
-		dtape_map_prune_shared_entries(map);
+		// a task whose last reference is gone is being destroyed: its map leaves the list in a moment
+		if (map->dtape_task && os_ref_retain_try(&map->dtape_task->xnu_task.ref_count)) {
+			task = map->dtape_task;
+		}
 	}
 	dtape_mutex_unlock(&all_maps_lock);
+	if (task) {
+		dtape_map_prune_shared_entries(map);
+		dtape_task_release_borrowed(task);
+	}
 };
 
 void dtape_vm_map_destroy(vm_map_t map) {
@@ -396,7 +408,7 @@ void dtape_vm_map_destroy(vm_map_t map) {
 	dtape_map_shared_entry_t* entry;
 	dtape_map_shared_entry_t* tmp;
 
-	// x86Sim: out of the sweep's list first (a sweep in progress holds the list lock: it finishes this map before)
+	// x86Sim: out of the sweep's list first (a sweep holds a reference to the task while it prunes this map)
 	dtape_mutex_lock(&all_maps_lock);
 	if (sweep_cursor == map) {
 		sweep_cursor = map->all_next;
