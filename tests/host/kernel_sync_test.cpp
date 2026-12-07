@@ -14,6 +14,12 @@
 
 namespace NativeCompletion {
 namespace DarlingServer {
+// the server's inline-work mode is off here: kernelSync waits for the worker
+struct Server {
+	static Server& sharedInstance() { static Server s; return s; }
+	bool inlineWork() const { return false; }
+	unsigned drainWork() { return 0; }
+};
 struct Thread {
 	static void kernelAsync(std::function<void()> function) {
 		// Model work that finishes before submission returns. Joining here keeps
@@ -49,6 +55,7 @@ static std::thread worker;
 namespace Types {
 using ::std::function;
 using ::std::unique_lock;
+namespace this_thread = ::std::this_thread;
 class mutex {
 	std::mutex native;
 public:
@@ -84,6 +91,12 @@ public:
 };
 }
 namespace DarlingServer {
+// the server's inline-work mode is off here: kernelSync waits for the worker
+struct Server {
+	static Server& sharedInstance() { static Server s; return s; }
+	bool inlineWork() const { return false; }
+	unsigned drainWork() { return 0; }
+};
 struct Thread {
 	static void kernelAsync(std::function<void()> function) {
 		worker = std::thread([function = std::move(function)] {
