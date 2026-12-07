@@ -57,6 +57,12 @@ struct dtape_thread {
 	bool kobject_restart_allowed;
 	// set by ipc_kobject_server() when it handed the request back instead of performing it
 	bool kobject_restart_requested;
+	// set by mach_msg_overwrite_trap() when libsystem_kernel asked to free deallocated OOL memory itself
+	// (DSERVER_MACH_SEND_CLIENT_FREES_OOL); consumed by ipc_kmsg_copyin_ool_descriptor()
+	bool client_frees_ool;
+	// set once a message's OOL copyin succeeded under that mode; thread_syscall_return()/the trap
+	// report DSERVER_MACH_MSG_OOL_COPIED_IN so the client can unmap the pages
+	bool ool_copied_in;
 	// the object of a memory entry whose creation failed after its memory may have been mapped into the task;
 	// kept until the thread's next mach_msg send completes, so a restarted request finds it (see mach_make_memory_entry_internal())
 	struct dtape_map_shared_descriptor* kept_descriptor;
@@ -68,13 +74,6 @@ struct dtape_thread {
 	// set by mach_msg_overwrite_trap() for a receive-only call; consumed by mach_msg_receive_results(),
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
-	// x86Sim: set by mach_msg_overwrite_trap() while it copies in a message whose sender frees its own out-of-line
-	// memory (DSERVER_MACH_SEND_CLIENT_FREES_OOL): ipc_kmsg_copyin_ool_descriptor() then leaves the sender's memory mapped
-	bool client_frees_ool;
-	// x86Sim: the message of the mach_msg_overwrite_trap() call in progress was copied in with the memory left to the
-	// sender; the call's result, whether it ends in that function or in a blocked receive's continuation
-	// (thread_syscall_return()), carries DSERVER_MACH_MSG_OOL_COPIED_IN
-	bool ool_copied_in;
 	// a message this thread had already dequeued when mapping its out-of-line memory was interrupted by a signal.
 	// the restarted receive on the same port or port set (`pending_receive_object`, referenced) gets it
 	struct ipc_kmsg* pending_receive_kmsg;
@@ -125,8 +124,22 @@ struct dtape_thread {
 	const char* uu_wmesg;
 	int uu_flag;
 
+	// the x86 debug state kept per thread as XNU keeps it in the PCB (dr0..dr3, dr6, dr7; dr4/dr5 read as 0), for
+	// both 32-bit and 64-bit tasks; the breakpoints dr7 enables are armed as perf events (see
+	// dtape_thread_set_debug_state()). debug_state_set once one was set: only then does a debug trap update dr6, as
+	// XNU updates it only for a thread with a PCB debug state. Zeroed for a fresh thread.
+	bool debug_state_set;
+	uint64_t debug_state[8];
+
 	struct thread xnu_thread;
 };
+
+// Checks an x86 debug state (dr0..dr7) as XNU checks it before it accepts it, and fixes it up the same way (dr7's
+// reserved bits, dr4 and dr5). is64: for a 64-bit task. Returns false for a state XNU refuses.
+bool dtape_debug_state_validate(uint64_t dr[8], bool is64);
+
+// Sets a thread's debug state, arming the breakpoints it enables. The state must have been validated.
+kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_t dr[8]);
 
 __attribute__((always_inline))
 static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {

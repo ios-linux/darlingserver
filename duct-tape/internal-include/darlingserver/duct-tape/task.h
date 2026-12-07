@@ -28,6 +28,11 @@ struct dtape_task {
 	_Atomic int category_role;
 	// the task's shared message queue region (see mach_sq.h); NULL until it asks for one
 	struct dtape_sq_region* sq_region;
+	// the task-wide x86 debug state (task_set_state) that new threads start with, as XNU keeps it in task_debug:
+	// dr0..dr7 as for a thread; debug_state_set once one was set
+	libsimple_lock_t debug_state_lock;
+	bool debug_state_set;
+	uint64_t debug_state[8];
 	struct task xnu_task;
 };
 
@@ -41,5 +46,8 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 
 void dtape_task_init(void);
 void dtape_task_release_borrowed(dtape_task_t* task);
+
+// nanoseconds as the mach absolute time unit of the asking task (125/3 ns ticks for arm64)
+uint64_t dtape_current_task_ns_to_mach_units(uint64_t ns);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_

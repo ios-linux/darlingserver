@@ -135,14 +135,14 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		process = processRegistry().registerIfAbsent(header->pid, [&]() {
 			std::shared_ptr<Process> tmp = nullptr;
 
-			int lifetimePipe = -1;
+			FD lifetimePipe;
 			bool forkChild = false;
 			Process::NSID forkParentNSID = 0;
 
 			if (header->number == dserver_callnum_checkin) {
 				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
 				if (checkinCall->body.lifetime_listener_pipe != -1) {
-					lifetimePipe = requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe);
+					lifetimePipe = FD(requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe));
 					checkinCall->body.lifetime_listener_pipe = -1;
 				}
 				forkChild = checkinCall->body.is_fork;
@@ -150,7 +150,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			}
 
 			try {
-				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), lifetimePipe, forkChild, forkParentNSID);
+				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, forkParentNSID);
 			} catch (std::system_error e) {
 				return tmp;
 			}
@@ -1849,6 +1849,32 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
 	}
 
 	_sendReply(code, fullLength);
+}
+
+void DarlingServer::Call::ProcessUidgid::processCall() {
+	int code = 0;
+	int uid = -1;
+	int gid = -1;
+
+	if (auto thread = _thread.lock()) {
+		if (thread->process()) {
+			if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
+				auto targetProcess = *maybeTargetProcess;
+				// read-only (-1, -1): the guest credentials the target's audit token
+				// carries, which is what XNU reports per process.
+				dtape_task_uidgid(targetProcess->_dtapeTask, -1, -1, &uid, &gid);
+			} else {
+				// not negated: the target may have exited, as in GetExecutablePath
+				code = ESRCH;
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, uid, gid);
 }
 
 void DarlingServer::Call::Groups::processCall() {

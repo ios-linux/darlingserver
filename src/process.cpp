@@ -44,23 +44,24 @@
 #include <atomic>
 #include <algorithm>
 #include <string>
+#include <vector>
 
 #include "procmap-query.h"
 #include <string_view> // x86Sim
 
 static DarlingServer::Log processLog("process");
 
-DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int pipe, bool forkChild, NSID forkParentNSID):
+DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, FD pipe, bool forkChild, NSID forkParentNSID):
 	_pid(id),
 	_nspid(nsid),
 	_architecture(architecture)
 {
-	int pidfd = (pipe >= 0) ? pipe : syscall(SYS_pidfd_open, _pid, 0);
-	if (pidfd < 0) {
+	FD pidfd(pipe.fd() >= 0 ? pipe.extract() : syscall(SYS_pidfd_open, _pid, 0));
+	if (pidfd.fd() < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to open pidfd for process");
 	}
 
-	_pidfd = std::make_shared<FD>(pidfd);
+	_pidfd = std::make_shared<FD>(std::move(pidfd));
 
 	// we could use stat instead of status, but it's more complicated with comm potentially getting in the way of parsing (it can include whitespace and parentheses)
 	std::ifstream statusFile("/proc/" + std::to_string(id) + "/status");
@@ -412,6 +413,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		// the cancel flag's TSD slot belonged to the old image;
 		// the new image registers its own when its libpthread initializes
 		mainThread->_cancelMarkedAddress = 0;
+		// the new image starts without debug state, and the kernel removed the breakpoint events on exec
+		mainThread->clearHardwareBreakpoints();
 
 		// the loader reports the new image's UUID once it has parsed the image
 		_executableUuid = {};
@@ -1455,9 +1458,44 @@ uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protecti
 	});
 };
 
-void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection) {
+void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable) {
+	const uintptr_t pageSize = sysconf(_SC_PAGESIZE);
+	const uintptr_t end = address + pageCount * pageSize;
+
+	// with keepExecutable, the executable parts of the range (they keep PROT_EXEC)
+	std::vector<std::pair<uintptr_t, uintptr_t>> executable;
+	if (keepExecutable && !(protection & PROT_EXEC)) {
+		for (uintptr_t cursor = address; cursor < end; ) {
+			uintptr_t start;
+			uintptr_t regionEnd;
+			int regionProtection;
+			bool shared;
+			uint64_t offset;
+			if (_queryRegion(cursor, true, start, regionEnd, regionProtection, shared, offset) != RegionQuery::found || start >= end) {
+				break;
+			}
+			if (regionProtection & PROT_EXEC) {
+				executable.emplace_back(std::max(start, address), std::min(regionEnd, end));
+			}
+			cursor = regionEnd;
+		}
+	}
+
 	return _performS2C([&](const std::shared_ptr<Thread>& thread) {
-		return thread->changeProtection(address, pageCount, protection);
+		if (executable.empty()) {
+			return thread->changeProtection(address, pageCount, protection);
+		}
+		uintptr_t position = address;
+		for (auto [start, executableEnd]: executable) {
+			if (position < start) {
+				thread->changeProtection(position, (start - position) / pageSize, protection);
+			}
+			thread->changeProtection(start, (executableEnd - start) / pageSize, protection | PROT_EXEC);
+			position = executableEnd;
+		}
+		if (position < end) {
+			thread->changeProtection(position, (end - position) / pageSize, protection);
+		}
 	});
 };
 
@@ -1557,9 +1595,8 @@ void DarlingServer::Process::notifyDead() {
 	// schedule the duct-taped task to be released
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	// also destroy the fork-wait semaphore here
+	// tearing down the IPC space sends port notifications, so dtape_task_dying runs here too
 	Thread::kernelAsync([self = shared_from_this()]() {
-		// x86Sim: (willi/darlingserver#3) its threads are dead: terminate the task's IPC now, as XNU does
-		// (ipc_space_terminate can block, so this needs the microthread context)
 		dtape_task_dying(self->_dtapeTask);
 
 		dtape_semaphore_t* forkWaitSemaphore = nullptr;

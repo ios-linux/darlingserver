@@ -29,9 +29,21 @@ endforeach()
 
 dserver_host_test(workqueue_inline SOURCES ${host}/workqueue_inline_test.cpp)
 
+dserver_host_test(stack_pool SOURCES ${host}/stack_pool_test.cpp ${root}/src/stack-pool.cpp)
+if (DSERVER_ASAN OR DSERVER_UBSAN)
+	target_compile_options(dserver_stack_pool_test PRIVATE -fsanitize=${dserver_sanitizers})
+	target_link_options(dserver_stack_pool_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+set_tests_properties(darlingserver_stack_pool PROPERTIES TIMEOUT 20)
+
+dserver_host_test(registry SOURCES ${host}/registry_test.cpp)
+target_include_directories(dserver_registry_test BEFORE PRIVATE ${host}/registry-stubs)
+set_tests_properties(darlingserver_registry PROPERTIES TIMEOUT 20)
+
 dserver_host_test(logging TEMP_DIR SOURCES ${host}/logging_test.cpp ${root}/src/logging.cpp)
 # stand-in server, process and thread headers, ahead of the real ones
 target_include_directories(dserver_logging_test BEFORE PRIVATE ${host}/logging-stubs)
+set_tests_properties(darlingserver_logging PROPERTIES TIMEOUT 15)
 
 dserver_host_test(system_config SOURCES ${host}/system_config_test.cpp ${root}/src/system-config.cpp ${root}/duct-tape/src/csr.c)
 target_include_directories(dserver_system_config_test PRIVATE ${root}/duct-tape/include)
@@ -111,6 +123,21 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/kernel_sync.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh -c "\"$@\" > \"$0\"" ${gen}/kernel_sync.inc
+		${host}/extract-static.sh ${root}/src/thread.cpp DarlingServer::Thread::kernelSync
+	DEPENDS ${host}/extract-static.sh ${root}/src/thread.cpp
+	VERBATIM
+)
+add_custom_command(
+	OUTPUT ${gen}/monitor_registration.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/monitor-registration-inc.sh ${root} ${gen}/monitor_registration.inc
+	DEPENDS ${host}/monitor-registration-inc.sh ${host}/extract-static.sh ${root}/src/server.cpp
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/process_ctor.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND sh ${host}/process-ctor-inc.sh ${root} ${gen}/process_ctor.inc
@@ -173,7 +200,7 @@ add_custom_command(
 add_custom_target(dserver_test_call_inc DEPENDS ${gen}/call.inc)
 
 foreach(topic call_peer_uid call_pid_order call_push_reply_pipe call_thread_owner call_fork_checkin call_sigprocess_legacy call_refused_pending)
-	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp)
+	dserver_host_test(${topic} SOURCES ${host}/${topic}_test.cpp ${root}/src/utility.cpp)
 	target_include_directories(dserver_${topic}_test PRIVATE ${host})
 	target_compile_definitions(dserver_${topic}_test PRIVATE CALL_FROM_MESSAGE_INC="${gen}/call.inc")
 	add_dependencies(dserver_${topic}_test dserver_test_call_inc)
@@ -182,8 +209,8 @@ endforeach()
 dserver_host_test(arg_parse SOURCES ${host}/arg_parse_test.cpp ${gen}/arg_parse.inc)
 target_compile_definitions(dserver_arg_parse_test PRIVATE ARG_PARSE_INC="${gen}/arg_parse.inc")
 
-dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc)
-target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc")
+dserver_host_test(process_fork_architecture SOURCES ${host}/process_fork_architecture_test.cpp ${gen}/process_ctor.inc ${root}/src/utility.cpp)
+target_compile_definitions(dserver_process_fork_architecture_test PRIVATE PROCESS_CTOR_INC="${gen}/process_ctor.inc" PROCESS_OWNS_LIFETIME_FD=1)
 
 dserver_host_test(process_state TEMP_DIR SOURCES ${host}/process_state_test.cpp ${gen}/process_state.inc)
 target_compile_definitions(dserver_process_state_test PRIVATE PROCESS_STATE_INC="${gen}/process_state.inc")
@@ -198,6 +225,18 @@ target_compile_definitions(dserver_guest_core_limit_test PRIVATE GUEST_CORE_LIMI
 
 dserver_host_test(thread_discovery SOURCES ${host}/thread_discovery_test.cpp ${gen}/thread_discovery.inc)
 target_compile_definitions(dserver_thread_discovery_test PRIVATE THREAD_DISCOVERY_INC="${gen}/thread_discovery.inc")
+
+dserver_host_test(kernel_sync SOURCES ${host}/kernel_sync_test.cpp ${gen}/kernel_sync.inc)
+target_compile_definitions(dserver_kernel_sync_test PRIVATE KERNEL_SYNC_INC="${gen}/kernel_sync.inc")
+set_tests_properties(darlingserver_kernel_sync PROPERTIES TIMEOUT 10)
+
+dserver_host_test(monitor_registration SOURCES ${host}/monitor_registration_test.cpp ${gen}/monitor_registration.inc ${root}/src/utility.cpp)
+target_compile_definitions(dserver_monitor_registration_test PRIVATE MONITOR_REGISTRATION_INC="${gen}/monitor_registration.inc")
+if (DSERVER_ASAN OR DSERVER_UBSAN)
+	target_compile_options(dserver_monitor_registration_test PRIVATE -fsanitize=${dserver_sanitizers} -fno-sanitize-recover=undefined)
+	target_link_options(dserver_monitor_registration_test PRIVATE -fsanitize=${dserver_sanitizers})
+endif()
+set_tests_properties(darlingserver_monitor_registration PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 
 dserver_host_test(microthread_migration SOURCES ${host}/microthread_migration_test.cpp ${gen}/microthread.inc)
 target_compile_options(dserver_microthread_migration_test PRIVATE -O2)
@@ -221,6 +260,12 @@ target_compile_definitions(dserver_pthread_cancel_test PRIVATE
 dserver_host_test(exception_codes SOURCES ${host}/exception_codes_test.c ${gen}/exception_codes.inc)
 target_compile_options(dserver_exception_codes_test PRIVATE -std=gnu11)
 target_compile_definitions(dserver_exception_codes_test PRIVATE EXCEPTION_CODES_INC="${gen}/exception_codes.inc")
+target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tape/include)
+
+# the perf events behind the x86 debug registers
+dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)
+target_include_directories(dserver_hw_breakpoints_test PRIVATE ${root}/duct-tape/include)
+set_tests_properties(darlingserver_hw_breakpoints PROPERTIES TIMEOUT 20)
 
 dserver_host_test(rpc_reply_fd SOURCES ${host}/rpc_reply_fd_test.c ${gen}/rpc/src/rpc.c)
 # rpc.c is included by the test rather than compiled on its own

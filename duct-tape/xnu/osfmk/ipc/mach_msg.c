@@ -650,19 +650,16 @@ mach_msg_overwrite_trap(
 	mach_msg_return_t  mr = MACH_MSG_SUCCESS;
 	vm_map_t map = current_map();
 
-#ifdef __DARLING__
 	/*
-	 * x86Sim: libsystem_kernel sets DSERVER_MACH_SEND_CLIENT_FREES_OOL (MACH_SEND_KERNEL, which a user can never pass: it
-	 * is masked off below) when it frees the sender's deallocated out-of-line memory itself. Once the message's
-	 * copyin succeeded (XNU has then removed that memory, whatever the send's outcome), the result carries
-	 * DSERVER_MACH_MSG_OOL_COPIED_IN for it; libsystem_kernel strips that bit.
+	 * libsystem_kernel sets DSERVER_MACH_SEND_CLIENT_FREES_OOL (MACH_SEND_KERNEL,
+	 * which a user can never pass: it is masked off below) when it frees sender
+	 * deallocated OOL memory itself. Once copyin succeeded, report
+	 * DSERVER_MACH_MSG_OOL_COPIED_IN so the client unmaps those pages.
 	 */
-	boolean_t x86sim_client_frees_ool = (option & DSERVER_MACH_SEND_CLIENT_FREES_OOL) && (option & MACH_SEND_MSG);
-	dtape_thread_t *x86sim_ool_dthread = dtape_thread_for_xnu_thread(current_thread());
-	if (x86sim_ool_dthread != NULL) {
-		x86sim_ool_dthread->ool_copied_in = false;
-	}
-#endif /* __DARLING__ */
+	boolean_t client_frees_ool = (option & DSERVER_MACH_SEND_CLIENT_FREES_OOL) && (option & MACH_SEND_MSG);
+	dtape_thread_t *ool_dthread = dtape_thread_for_xnu_thread(current_thread());
+	if (ool_dthread != NULL)
+		ool_dthread->ool_copied_in = false;
 
 	/* Only accept options allowed by the user */
 	option &= MACH_MSG_OPTION_USER;
@@ -703,23 +700,16 @@ mach_msg_overwrite_trap(
 				x86sim_rpcstat_msg(kmsg->ikm_header->msgh_bits, (option & MACH_RCV_MSG) != 0);
 			}
 		}
-#ifdef __DARLING__
 		{
-			dtape_thread_t *ool_dthread = dtape_thread_for_xnu_thread(current_thread());
-			if (ool_dthread != NULL) {
-				ool_dthread->client_frees_ool = x86sim_client_frees_ool;
-			}
+			dtape_thread_t *copyin_dthread = dtape_thread_for_xnu_thread(current_thread());
+			if (copyin_dthread != NULL)
+				copyin_dthread->client_frees_ool = client_frees_ool;
 			mr = ipc_kmsg_copyin(kmsg, space, map, priority, &option);
-			if (ool_dthread != NULL) {
-				ool_dthread->client_frees_ool = false;
-			}
-			if (ool_dthread != NULL) {
-				ool_dthread->ool_copied_in = x86sim_client_frees_ool && mr == MACH_MSG_SUCCESS;
-			}
+			if (copyin_dthread != NULL)
+				copyin_dthread->client_frees_ool = false;
+			if (copyin_dthread != NULL)
+				copyin_dthread->ool_copied_in = client_frees_ool && mr == MACH_MSG_SUCCESS;
 		}
-#else
-		mr = ipc_kmsg_copyin(kmsg, space, map, priority, &option);
-#endif /* __DARLING__ */
 
 		if (mr != MACH_MSG_SUCCESS) {
 			ipc_kmsg_free(kmsg);
@@ -852,14 +842,12 @@ mach_msg_overwrite_trap(
 
 end:
 	ipc_port_thread_group_unblocked();
-#ifdef __DARLING__
-	if (x86sim_ool_dthread != NULL && x86sim_ool_dthread->ool_copied_in) {
-		x86sim_ool_dthread->ool_copied_in = false;
-		if ((int)mr >= 0) {
+	if (ool_dthread != NULL && ool_dthread->ool_copied_in) {
+		bool ool_copied_in = ool_dthread->ool_copied_in;
+		ool_dthread->ool_copied_in = false;
+		if (ool_copied_in && (int)mr >= 0)
 			mr |= DSERVER_MACH_MSG_OOL_COPIED_IN;
-		}
 	}
-#endif /* __DARLING__ */
 	return mr;
 }
 

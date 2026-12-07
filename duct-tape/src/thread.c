@@ -32,10 +32,19 @@
 
 #define LINUX_ENOSYS 38
 #define LINUX_EFAULT 14
+#define LINUX_EPERM 1
+#define LINUX_ENOENT 2
+#define LINUX_EACCES 13
+#define LINUX_ENODEV 19
+#define LINUX_EINVAL 22
+#define LINUX_ENOSPC 28
+#define LINUX_EOPNOTSUPP 95
 
 #define LINUX_SI_USER 0
 #define LINUX_SI_KERNEL 0x80
+#define LINUX_TRAP_TRACE 2
 #define LINUX_TRAP_HWBKPT 4
+#define LINUX_TRAP_PERF 6
 #define LINUX_SEGV_ACCERR 2
 #define LINUX_SEGV_PKUERR 4
 #define LINUX_BUS_ADRERR 2
@@ -63,7 +72,7 @@ kern_return_t thread_get_state(thread_t thread, int flavor, thread_state_t state
 thread_t current_thread(void);
 
 dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context) {
-	dtape_thread_t* thread = malloc(sizeof(dtape_thread_t));
+	dtape_thread_t* thread = calloc(1, sizeof(dtape_thread_t));
 	if (!thread) {
 		return NULL;
 	}
@@ -86,6 +95,8 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->name = NULL;
 	thread->waiting_suspended = false;
 	thread->off_task_list = false; // x86Sim (willi/darlingserver#10)
+	thread->debug_state_set = false;
+	memset(thread->debug_state, 0, sizeof(thread->debug_state));
 	thread->wakeup_pending = false;
 	thread->interrupt_deferred = false;
 	thread->wait_restart = false;
@@ -259,6 +270,11 @@ void dtape_thread_set_exception_state(dtape_thread_t* thread, const dtape_except
 // The caller's buffers have its build architecture's layout, not the task's under an emulator
 // (x86_64 code in an arm64 task); with no conversion, the state is not transferred.
 static bool dtape_thread_user_state_matches_task(dtape_task_t* task, dserver_rpc_architecture_t caller_architecture) {
+	// The thread and float states of a ppc task are not kept here yet: the caller keeps its own, as when the layouts
+	// differ.
+	if (task->architecture == dserver_rpc_architecture_ppc) {
+		return false;
+	}
 	if (caller_architecture == task->architecture) {
 		return true;
 	}
@@ -380,6 +396,161 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, dserver_rpc_architec
 	return 0;
 };
 
+#if __x86_64__ || __i386__
+//
+// x86 debug registers
+//
+// A debugger arms hardware watchpoints and breakpoints by setting a thread's debug state (dr0..dr3 hold the addresses,
+// dr7 enables them and gives each one's condition and length) and learns which one hit from dr6. A program on Linux
+// cannot reach the debug registers, so each enabled slot becomes a perf hardware breakpoint event on the thread
+// (darlingserver's thread_set_hw_breakpoints hook). The event's synchronous SIGTRAP comes back here as a debug trap
+// (dtape_thread_process_signal()), which sets dr6 and raises EXC_BREAKPOINT as XNU's user_trap() does for T_DEBUG.
+
+#define DR7_LOCAL_ENABLE(slot) (1ull << (2 * (slot)))
+#define DR7_GLOBAL_ENABLES 0xaaull
+#define DR7_CONDITION(dr7, slot) (((dr7) >> (16 + 4 * (slot))) & 0x3)
+#define DR7_LENGTH(dr7, slot) (((dr7) >> (18 + 4 * (slot))) & 0x3)
+// dr7's reserved bits as XNU fixes them (Intel SDM vol. 3, 18.2.4): bit 10 set; 11, 12, 14 and 15 clear
+#define DR7_RESERVED_SET (1ull << 10)
+#define DR7_RESERVED_CLEAR ((1ull << 11) | (1ull << 12) | (1ull << 14) | (1ull << 15))
+// dr6 after a debug exception (Intel SDM vol. 3, 18.2.3): the reserved bits 4-11 and 16-31 read as 1 and bit 12 as
+// 0, plus B0..B3 for the breakpoints whose condition was met, or BS for a single step
+#define DR6_RESERVED_ONES 0xffff0ff0ull
+#define DR6_SINGLE_STEP (1ull << 14)
+
+bool dtape_debug_state_validate(uint64_t dr[8], bool is64) {
+	// XNU checks the low 32 bits of dr7 (dr7d_is_valid() in osfmk/i386/pcb.c), and clears its high bits for a 64-bit
+	// state
+	uint64_t dr7 = dr[7] & 0xffffffffull;
+
+	for (int slot = 0; slot < DTAPE_HW_BREAKPOINT_COUNT; slot++) {
+		// I/O breakpoints (R/W 10): refused whether enabled or not, as macOS 10.14.4 and 26.7.3 refuse them
+		if (DR7_CONDITION(dr7, slot) == 2) {
+			return false;
+		}
+		// an instruction breakpoint must have length bits 00
+		if (DR7_CONDITION(dr7, slot) == 0 && DR7_LENGTH(dr7, slot) != 0) {
+			return false;
+		}
+	}
+
+	// no global enables
+	if (dr7 & DR7_GLOBAL_ENABLES) {
+		return false;
+	}
+
+	// no enabled address beyond user space (debug_state_is_valid64())
+	if (is64) {
+		for (int slot = 0; slot < DTAPE_HW_BREAKPOINT_COUNT; slot++) {
+			if ((dr7 & DR7_LOCAL_ENABLE(slot)) && dr[slot] >= VM_MAX_PAGE_ADDRESS) {
+				return false;
+			}
+		}
+	} else {
+		for (int slot = 0; slot < 8; slot++) {
+			dr[slot] &= 0xffffffffull;
+		}
+	}
+
+	dr[7] = (dr7 | DR7_RESERVED_SET) & ~DR7_RESERVED_CLEAR;
+	dr[4] = 0;
+	dr[5] = 0;
+	return true;
+};
+
+static void debug_state_slots(const uint64_t dr[8], dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT]) {
+	// length bits: 00 one byte, 01 two, 11 four, 10 eight
+	static const uint8_t lengths[4] = { 1, 2, 8, 4 };
+
+	for (int slot = 0; slot < DTAPE_HW_BREAKPOINT_COUNT; slot++) {
+		slots[slot].enabled = (dr[7] & DR7_LOCAL_ENABLE(slot)) != 0;
+		slots[slot].condition = (dtape_hw_breakpoint_condition_t) DR7_CONDITION(dr[7], slot);
+		slots[slot].length = (slots[slot].condition == dtape_hw_breakpoint_execute) ? 1 : lengths[DR7_LENGTH(dr[7], slot)];
+		slots[slot].address = dr[slot];
+	}
+};
+
+kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_t dr[8]) {
+	dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
+	debug_state_slots(dr, slots);
+
+	// darlingserver logs why breakpoints could not be armed
+	int error = dtape_hooks->thread_set_hw_breakpoints(thread->context, slots);
+	switch (-error) {
+		case 0:
+			break;
+		case LINUX_EINVAL:
+			return KERN_INVALID_ARGUMENT;
+		case LINUX_ENOSPC:
+			// the CPU's debug registers are taken (by a debugger or perf on the host)
+			return KERN_NO_SPACE;
+		case LINUX_EACCES:
+		case LINUX_EPERM:
+		case LINUX_ENOENT:
+		case LINUX_ENODEV:
+		case LINUX_EOPNOTSUPP:
+		case LINUX_ENOSYS:
+			// the host does not allow hardware breakpoint events, or has none
+			return KERN_NOT_SUPPORTED;
+		default:
+			return KERN_FAILURE;
+	}
+
+	memcpy(thread->debug_state, dr, sizeof(thread->debug_state));
+	thread->debug_state_set = true;
+	return KERN_SUCCESS;
+};
+
+void dtape_thread_inherit_debug_state(dtape_thread_t* thread) {
+	dtape_task_t* task = dtape_task_for_thread(thread);
+	uint64_t dr[8];
+	bool set;
+
+	libsimple_lock_lock(&task->debug_state_lock);
+	set = task->debug_state_set;
+	memcpy(dr, task->debug_state, sizeof(dr));
+	libsimple_lock_unlock(&task->debug_state_lock);
+
+	if (set) {
+		kern_return_t kr = dtape_thread_set_debug_state(thread, dr);
+		if (kr != KERN_SUCCESS) {
+			dtape_log_error("%llu: the task-wide debug state could not be armed on a new thread: %d", thread->xnu_thread.thread_id, kr);
+		}
+	}
+};
+
+// A debug trap of a thread with a debug state sets dr6, as XNU sets it from the processor's: si_addr of a
+// breakpoint event's SIGTRAP is the event's address, which names the slots that hit.
+static void debug_trap_set_dr6(dtape_thread_t* thread, int code, uintptr_t signal_address) {
+	if (!thread->debug_state_set) {
+		return;
+	}
+
+	uint64_t dr6 = DR6_RESERVED_ONES;
+	if (code == LINUX_TRAP_TRACE) {
+		dr6 |= DR6_SINGLE_STEP;
+	} else {
+		dtape_hw_breakpoint_t slots[DTAPE_HW_BREAKPOINT_COUNT];
+		debug_state_slots(thread->debug_state, slots);
+		for (int slot = 0; slot < DTAPE_HW_BREAKPOINT_COUNT; slot++) {
+			uint64_t address = slots[slot].address;
+			if (slots[slot].condition != dtape_hw_breakpoint_execute) {
+				address &= ~(uint64_t)(slots[slot].length - 1);
+			}
+			if (slots[slot].enabled && address == signal_address) {
+				dr6 |= 1ull << slot;
+			}
+		}
+	}
+	thread->debug_state[6] = dr6;
+};
+#else
+void dtape_thread_inherit_debug_state(dtape_thread_t* thread) {
+	// the x86 debug state exists only on an Intel host
+	(void) thread;
+};
+#endif
+
 void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, int linux_signal_number, int code, uintptr_t signal_address) {
 	mach_exception_data_type_t codes[EXCEPTION_CODE_MAX] = { 0, 0 };
 	dtape_task_t* task = dtape_task_for_thread(thread);
@@ -448,16 +619,13 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 			codes[0] = EXC_ARM_BREAKPOINT;
 #else
 			codes[0] = (code == LINUX_SI_KERNEL) ? EXC_I386_BPT : EXC_I386_SGL;
-#endif
 
-			if (code == LINUX_TRAP_HWBKPT) {
-#if 0
-				codes[1] = thread->triggered_watchpoint_address;
-#else
-				dtape_stub("LINUX_TRAP_HWBKPT");
-				codes[1] = 0;
-#endif
+			// a single step, or a hardware breakpoint (a perf event's or, from ptrace, the kernel's): the subcode
+			// stays 0 and dr6 says which, as macOS reports a watchpoint hit (EXC_I386_SGL, subcode 0)
+			if (code == LINUX_TRAP_TRACE || code == LINUX_TRAP_HWBKPT || code == LINUX_TRAP_PERF) {
+				debug_trap_set_dr6(thread, code, signal_address);
 			}
+#endif
 			break;
 		/*
 		case LINUX_SIGSYS:
@@ -906,13 +1074,14 @@ void thread_set_thread_name(thread_t xthread, const char* name) {
 
 __attribute__((noreturn))
 void thread_syscall_return(kern_return_t ret) {
-	// x86Sim: a blocked receive of a mach_msg_overwrite_trap() call ends here (see dtape_thread_t's ool_copied_in)
+	// A blocked receive of a mach_msg_overwrite_trap() call returns here; report
+	// deallocated-OOL copyin success so the client can free the sender pages.
 	dtape_thread_t* ool_dthread = dtape_thread_for_xnu_thread(current_thread());
 	if (ool_dthread != NULL && ool_dthread->ool_copied_in) {
+		bool ool_copied_in = ool_dthread->ool_copied_in;
 		ool_dthread->ool_copied_in = false;
-		if ((int)ret >= 0) {
+		if (ool_copied_in && (int)ret >= 0)
 			ret |= DSERVER_MACH_MSG_OOL_COPIED_IN;
-		}
 	}
 	dtape_hooks->current_thread_syscall_return(ret);
 	__builtin_unreachable();
@@ -1077,83 +1246,29 @@ thread_set_state(
 			}
 			case x86_DEBUG_STATE32:
 			{
+				if (state_count < x86_DEBUG_STATE32_COUNT)
+					return KERN_INVALID_ARGUMENT;
 				if (dtask->architecture == dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
+
 				const x86_debug_state32_t* s = (x86_debug_state32_t*) state;
-				x86_debug_state64_t s64;
-
-				s64.dr0 = s->dr0;
-				s64.dr1 = s->dr1;
-				s64.dr2 = s->dr2;
-				s64.dr3 = s->dr3;
-				s64.dr4 = s->dr4;
-				s64.dr5 = s->dr5;
-				s64.dr6 = s->dr6;
-				s64.dr7 = s->dr7;
-
-				return thread_set_state(thread, x86_DEBUG_STATE64, (thread_state_t) &s64,
-						x86_DEBUG_STATE64_COUNT);
+				uint64_t dr[8] = { s->dr0, s->dr1, s->dr2, s->dr3, s->dr4, s->dr5, s->dr6, s->dr7 };
+				if (!dtape_debug_state_validate(dr, false))
+					return KERN_INVALID_ARGUMENT;
+				return dtape_thread_set_debug_state(dthread, dr);
 			}
 			case x86_DEBUG_STATE64:
 			{
-#if 0
+				if (state_count < x86_DEBUG_STATE64_COUNT)
+					return KERN_INVALID_ARGUMENT;
 				if (dtask->architecture != dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
 
 				const x86_debug_state64_t* s = (x86_debug_state64_t*) state;
-
-				struct thread_struct *lthread = &ltask->thread;
-				int i;
-
-				for (i = 0; i < 4; i++)
-				{
-					__uint64_t addr = (&s->dr0)[i];
-
-					if (lthread->ptrace_bps[i] != NULL)
-					{
-						struct perf_event* pevent = lthread->ptrace_bps[i];
-						struct perf_event_attr attr = pevent->attr;
-
-						if (s->dr7 & (1 << (2*i)))
-						{
-							// Possibly modify an existing watchpoint
-							fill_breakpoint(&attr, s->dr7, i);
-							attr.bp_addr = addr;
-
-							if (memcmp(&attr, &pevent->attr, sizeof(attr)) == 0)
-								continue; // no change
-						}
-						else
-						{
-							// Disable the watchpoint
-							if (attr.disabled)
-								continue; // already disabled
-
-							attr.disabled = true;
-						}
-
-						modify_user_hw_breakpoint(pevent, &attr);
-					}
-					else if (s->dr7 & (1 << (2*i)))
-					{
-						// Create a new watchpoint
-						struct perf_event_attr attr;
-						struct perf_event* pevent;
-
-						fill_breakpoint(&attr, s->dr7, i);
-						attr.bp_addr = addr;
-
-						pevent = register_user_hw_breakpoint(&attr, watchpoint_callback, NULL, ltask);
-						lthread->ptrace_bps[i] = pevent;
-					}
-				}
-
-				return KERN_SUCCESS;
-#else
-				// TODO
-				dtape_stub("debug state");
-				return KERN_NOT_SUPPORTED;
-#endif
+				uint64_t dr[8] = { s->dr0, s->dr1, s->dr2, s->dr3, s->dr4, s->dr5, s->dr6, s->dr7 };
+				if (!dtape_debug_state_validate(dr, true))
+					return KERN_INVALID_ARGUMENT;
+				return dtape_thread_set_debug_state(dthread, dr);
 			}
 			default:
 				return KERN_INVALID_ARGUMENT;
@@ -1373,11 +1488,18 @@ thread_get_state_internal(
 				if (dtask->architecture == dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
 
-				// Hardware debug registers cannot be set (thread_set_state for this flavor is not supported),
-				// so none is ever armed: report them as cleared.
+				// as stored by thread_set_state (zero for a thread that never had a debug state), dr6 as the last debug
+				// trap left it
 				x86_debug_state32_t* s = (x86_debug_state32_t*) state;
 				*state_count = x86_DEBUG_STATE32_COUNT;
-				memset(s, 0, sizeof(*s));
+				s->dr0 = (uint32_t) dthread->debug_state[0];
+				s->dr1 = (uint32_t) dthread->debug_state[1];
+				s->dr2 = (uint32_t) dthread->debug_state[2];
+				s->dr3 = (uint32_t) dthread->debug_state[3];
+				s->dr4 = 0;
+				s->dr5 = 0;
+				s->dr6 = (uint32_t) dthread->debug_state[6];
+				s->dr7 = (uint32_t) dthread->debug_state[7];
 
 				return KERN_SUCCESS;
 			}
@@ -1387,18 +1509,54 @@ thread_get_state_internal(
 
 				if (*state_count < x86_EXCEPTION_STATE_COUNT)
 					return KERN_INVALID_ARGUMENT;
-				if (dtask->architecture != dserver_rpc_architecture_x86_64)
-					return KERN_INVALID_ARGUMENT;
 
 				memset(s, 0, sizeof(*s));
-				mach_msg_type_number_t count = x86_EXCEPTION_STATE64_COUNT;
-				kern_return_t kr = thread_get_state_internal(thread, x86_EXCEPTION_STATE64, (thread_state_t) &s->ues.es64, &count, to_user);
-				if (kr != KERN_SUCCESS)
-					return kr;
+				if (dtask->architecture == dserver_rpc_architecture_x86_64)
+				{
+					mach_msg_type_number_t count = x86_EXCEPTION_STATE64_COUNT;
+					kern_return_t kr = thread_get_state_internal(thread, x86_EXCEPTION_STATE64, (thread_state_t) &s->ues.es64, &count, to_user);
+					if (kr != KERN_SUCCESS)
+						return kr;
 
-				s->esh.flavor = x86_EXCEPTION_STATE64;
-				s->esh.count = x86_EXCEPTION_STATE64_COUNT;
+					s->esh.flavor = x86_EXCEPTION_STATE64;
+					s->esh.count = x86_EXCEPTION_STATE64_COUNT;
+				}
+				else
+				{
+					mach_msg_type_number_t count = x86_EXCEPTION_STATE32_COUNT;
+					kern_return_t kr = thread_get_state_internal(thread, x86_EXCEPTION_STATE32, (thread_state_t) &s->ues.es32, &count, to_user);
+					if (kr != KERN_SUCCESS)
+						return kr;
+
+					s->esh.flavor = x86_EXCEPTION_STATE32;
+					s->esh.count = x86_EXCEPTION_STATE32_COUNT;
+				}
 				*state_count = x86_EXCEPTION_STATE_COUNT;
+				return KERN_SUCCESS;
+			}
+			case x86_EXCEPTION_STATE32:
+			{
+				if (*state_count < x86_EXCEPTION_STATE32_COUNT)
+					return KERN_INVALID_ARGUMENT;
+				if (dtask->architecture == dserver_rpc_architecture_x86_64)
+					return KERN_INVALID_ARGUMENT;
+
+				// as for x86_EXCEPTION_STATE64
+				thread_lock(thread);
+				dtape_thread_user_state_t* current = LIST_FIRST(&dthread->user_states);
+				bool has_exception_state = current->has_exception_state;
+				dtape_exception_state_t exception_state = current->exception_state;
+				thread_unlock(thread);
+
+				x86_exception_state32_t* s = (x86_exception_state32_t*) state;
+				*state_count = x86_EXCEPTION_STATE32_COUNT;
+				memset(s, 0, sizeof(*s));
+				if (has_exception_state) {
+					s->trapno = exception_state.trapno;
+					s->err = exception_state.err;
+					s->faultvaddr = exception_state.fault_address;
+				}
+
 				return KERN_SUCCESS;
 			}
 			case x86_EXCEPTION_STATE64:
@@ -1415,16 +1573,17 @@ thread_get_state_internal(
 				dtape_exception_state_t exception_state = current->exception_state;
 				thread_unlock(thread);
 
-				// known only for signal frames whose state libsystem_kernel supplies
-				if (!has_exception_state)
-					return KERN_INVALID_ARGUMENT;
-
 				x86_exception_state64_t* s = (x86_exception_state64_t*) state;
 				*state_count = x86_EXCEPTION_STATE64_COUNT;
 				memset(s, 0, sizeof(*s));
-				s->trapno = exception_state.trapno;
-				s->err = exception_state.err;
-				s->faultvaddr = exception_state.fault_address;
+				// Known only for signal frames whose state libsystem_kernel supplies. A thread that is not handling
+				// an exception reports zeros. XNU answers this flavour for every thread of a task, and debuggers
+				// and crash reporters ask for it of all of them, so a failure here would make them give up.
+				if (has_exception_state) {
+					s->trapno = exception_state.trapno;
+					s->err = exception_state.err;
+					s->faultvaddr = exception_state.fault_address;
+				}
 
 				return KERN_SUCCESS;
 			}
@@ -1435,10 +1594,19 @@ thread_get_state_internal(
 				if (dtask->architecture != dserver_rpc_architecture_x86_64)
 					return KERN_INVALID_ARGUMENT;
 
-				// see x86_DEBUG_STATE32
-				x86_debug_state64_t* s = (x86_debug_state64_t*) state;
+				// return the debug state thread_set_state stored
+				// (XNU's get_debug_state64: the PCB registers, or zeroed when
+				// none was ever set). dr4/dr5 read back 0.
+				x86_debug_state64_t* ds = (x86_debug_state64_t*) state;
+				ds->dr0 = dthread->debug_state[0];
+				ds->dr1 = dthread->debug_state[1];
+				ds->dr2 = dthread->debug_state[2];
+				ds->dr3 = dthread->debug_state[3];
+				ds->dr4 = 0;
+				ds->dr5 = 0;
+				ds->dr6 = dthread->debug_state[6];
+				ds->dr7 = dthread->debug_state[7];
 				*state_count = x86_DEBUG_STATE64_COUNT;
-				memset(s, 0, sizeof(*s));
 
 				return KERN_SUCCESS;
 			}
@@ -1916,6 +2084,9 @@ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, 
 			uint64_t computation, constraint;
 			nanoseconds_to_absolutetime(5 * NSEC_PER_MSEC, &computation);
 			nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &constraint);
+			// nanoseconds_to_absolutetime() is the identity here: an arm64 task counts ticks
+			computation = dtape_current_task_ns_to_mach_units(computation);
+			constraint = dtape_current_task_ns_to_mach_units(constraint);
 			info->period = 0;
 			info->computation = (uint32_t)computation;
 			info->constraint = (uint32_t)constraint;

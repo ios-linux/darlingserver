@@ -5,6 +5,11 @@
 #   message_*  links <source-root>/src/message.cpp, compiled unchanged (real sockets, real MessageQueue).
 #   workqueue_*  header-only: includes <source-root>/internal-include/darlingserver/workers.hpp unchanged;
 #              SINGLE_THREADED=0 builds it as the multi-threaded queue.
+#   registry   header-only: includes the real Registry template with forward-declared Process/Thread;
+#              exercises native locking and allocation-failure rollback.
+#   stack_pool links the real StackPool with native mappings; checks bounded retention and reuse.
+#   monitor_registration includes the monitor registry and Monitor methods cut out of
+#              <source-root>/src/server.cpp, with native epoll, descriptors and allocation failures.
 #   logging    links <source-root>/src/logging.cpp, compiled unchanged against stand-in server, process
 #              and thread headers (tests/host/logging-stubs).
 #   call_*     includes Call::callFromMessage cut verbatim out of <source-root>/src/call.cpp
@@ -12,7 +17,7 @@
 #   system_config  links <source-root>/src/system-config.cpp and duct-tape/src/csr.c, compiled unchanged;
 #              <sys/csr.h> comes from the imported XNU headers.
 #   process_fork_architecture  includes the Process constructor cut out of <source-root>/src/process.cpp
-#              (tests/host/process-ctor-inc.sh) and checks which architecture a new process's task gets.
+#              (tests/host/process-ctor-inc.sh); checks architecture and native lifetime descriptor ownership.
 #   process_region_lookup  includes Process::_queryRegion(), memoryRegionInfo() and getNextRegion() cut out of
 #              <source-root>/src/process.cpp (tests/host/extract-static.sh) with the maps helpers they call, and checks
 #              that a lookup of an unmapped address is answered without reading the maps text, and that the maps
@@ -31,6 +36,8 @@
 #              children that make their own user namespaces, and the libexec override rule.
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
+#   kernel_sync includes Thread::kernelSync() cut out of <source-root>/src/thread.cpp;
+#              checks native early completion and controlled notification lifetime ordering.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
 #   blocking_offload  includes Thread::runBlocking() and the scheduler, suspend and resume functions cut out of
@@ -64,12 +71,26 @@ case $test in
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h" # config.hpp only needs these two names
 		$cxx $flags -I"$work" -pthread -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} -o "$work/t" "$here/host/${test}_test.cpp"
 		;;
+	registry)
+		$cxx -I"$here/host/registry-stubs" $flags -Wall -Wextra -Werror -pthread \
+			-o "$work/t" "$here/host/registry_test.cpp"
+		;;
+	stack_pool)
+		$cxx $flags -Wall -Wextra -Werror -pthread -o "$work/t" \
+			"$here/host/stack_pool_test.cpp" "$root/src/stack-pool.cpp"
+		;;
+	monitor_registration)
+		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
+		$cxx $flags -Wall -Wextra -Werror -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
+			-o "$work/t" "$here/host/monitor_registration_test.cpp" "$root/src/utility.cpp"
+		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
 		;;
 	call_*)
 		python3 "$here/host/extract-function.py" "$root/src/call.cpp" "$work/call.inc"
-		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		$cxx $flags -I"$here/host" -DCALL_FROM_MESSAGE_INC="\"$work/call.inc\"" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	system_config)
 		# -idirafter: only headers the host lacks (sys/csr.h, sys/appleapiopts.h) come from XNU
@@ -79,7 +100,12 @@ case $test in
 		;;
 	process_fork_architecture)
 		sh "$here/host/process-ctor-inc.sh" "$root" "$work/process_ctor.inc"
-		$cxx $flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		process_fd_flags=
+		if grep -q 'Architecture architecture, FD pipe' "$root/src/process.cpp"; then
+			process_fd_flags=-DPROCESS_OWNS_LIFETIME_FD=1
+		fi
+		$cxx $flags $process_fd_flags -DPROCESS_CTOR_INC="\"$work/process_ctor.inc\"" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$root/src/utility.cpp"
 		;;
 	process_region_lookup)
 		"$here/host/extract-static.sh" "$root/src/process.cpp" parseMapsLine procmapQuery procmapProtection > "$work/process_maps.inc"
@@ -116,6 +142,11 @@ case $test in
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"
 		$cxx $flags -pthread -DTHREAD_DISCOVERY_INC="\"$work/thread_discovery.inc\"" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	kernel_sync)
+		"$here/host/extract-static.sh" "$root/src/thread.cpp" DarlingServer::Thread::kernelSync > "$work/kernel_sync.inc"
+		$cxx $flags -Wall -Wextra -Werror -pthread -DKERNEL_SYNC_INC="\"$work/kernel_sync.inc\"" \
+			-o "$work/t" "$here/host/kernel_sync_test.cpp"
 		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"

@@ -64,6 +64,8 @@ namespace DarlingServer {
 			x86_64 = dserver_rpc_architecture_x86_64,
 			ARM32 = dserver_rpc_architecture_arm32,
 			ARM64 = dserver_rpc_architecture_arm64,
+			// a 32-bit big-endian task (run emulated); its messages to the server are little-endian like the others'
+			PPC = dserver_rpc_architecture_ppc,
 		};
 
 		static constexpr const char* architectureToString(Architecture architecture) {
@@ -72,6 +74,7 @@ namespace DarlingServer {
 				case Architecture::x86_64:  return "x86_64";
 				case Architecture::ARM32:   return "ARM32";
 				case Architecture::ARM64:   return "ARM64";
+				case Architecture::PPC:     return "ppc";
 				default: return "Unknown";
 			}
 		}
@@ -228,8 +231,10 @@ namespace DarlingServer {
 		 * before the fork. The child may check in after that process has died, when the kernel has already made the
 		 * child the reaper's, so the parent recorded here is the one the child names rather than the one the kernel
 		 * reports. Zero means the caller does not know it.
+		 * Takes ownership of `pipe`, or opens a pidfd if it is empty. The descriptor
+		 * is closed if construction fails.
 		 */
-		Process(ID id, NSID nsid, Architecture architecture, int pipe = -1, bool forkChild = false, NSID forkParentNSID = 0);
+		Process(ID id, NSID nsid, Architecture architecture, FD pipe = FD(), bool forkChild = false, NSID forkParentNSID = 0);
 		Process(KernelProcessConstructorTag tag);
 		~Process();
 
@@ -383,7 +388,8 @@ namespace DarlingServer {
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
 		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv = false);
-		void changeProtection(uintptr_t address, size_t pageCount, int protection);
+		// keepExecutable: pages that are executable now stay executable (only as far as PROCMAP_QUERY can tell)
+		void changeProtection(uintptr_t address, size_t pageCount, int protection, bool keepExecutable = false);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);
 
 		uintptr_t getNextRegion(uintptr_t address) const;

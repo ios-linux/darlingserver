@@ -258,6 +258,10 @@ struct DTapeHooks {
 		return static_cast<DarlingServer::Thread*>(thread_context)->eternalID();
 	};
 
+	static int dtape_hook_thread_set_hw_breakpoints(void* thread_context, const dtape_hw_breakpoint_t breakpoints[DTAPE_HW_BREAKPOINT_COUNT]) {
+		return static_cast<DarlingServer::Thread*>(thread_context)->setHardwareBreakpoints(breakpoints);
+	};
+
 	static void dtape_hook_current_thread_interrupt_disable(void) {
 		DarlingServer::Thread::interruptDisable();
 	};
@@ -471,12 +475,12 @@ struct DTapeHooks {
 		}
 	};
 
-	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
+	static int dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection, bool keep_executable) {
 		try {
-			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection);
-			return true;
-		} catch (std::system_error e) {
-			return false;
+			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection, keep_executable);
+			return 0;
+		} catch (const std::system_error& e) {
+			return e.code().value() ? e.code().value() : EIO;
 		}
 	};
 
@@ -592,6 +596,7 @@ struct DTapeHooks {
 		.thread_send_signal = dtape_hook_thread_send_signal,
 		.thread_context_dispose = dtape_hook_thread_context_dispose,
 		.thread_eternal_id = dtape_hook_thread_eternal_id,
+		.thread_set_hw_breakpoints = dtape_hook_thread_set_hw_breakpoints,
 
 		.current_thread_interrupt_disable = dtape_hook_current_thread_interrupt_disable,
 		.current_thread_interrupt_enable = dtape_hook_current_thread_interrupt_enable,
@@ -982,67 +987,67 @@ void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
 	_workQueue.push(thread);
 };
 
-void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
-	bool valid = true;
-
-	_monitorsLock.lock();
-	for (size_t i = 0; i < _monitors.size(); ++i) {
-		if (_monitors[i].get() == monitor.get()) {
-			valid = false;
-			break;
-		}
+static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors) {
+	if (monitors.size() < monitors.capacity()) {
+		return;
 	}
+	const auto capacity = monitors.capacity();
+	const auto maximum = monitors.max_size();
+	if (capacity == maximum) {
+		throw std::length_error("Monitor registry capacity exhausted");
+	}
+	// Grow geometrically without overflowing size_t or exceeding max_size.
+	const auto next = capacity == 0 ? 1 : capacity <= maximum / 2 ? capacity * 2 : maximum;
+	monitors.reserve(next);
+};
 
-	if (!valid) {
-		_monitorsLock.unlock();
+void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
+	std::unique_lock registryLock(_monitorsLock);
+	if (std::find(_monitors.begin(), _monitors.end(), monitor) != _monitors.end()) {
 		return;
 	}
 
-	monitor->_lock.lock();
-	struct epoll_event settings;
+	// Keep the established registry -> monitor lock order. Reserve before
+	// epoll changes state; a failed allocation must leave no registration.
+	std::unique_lock monitorLock(monitor->_lock);
+	reserveMonitorSlot(_monitors);
+
+	struct epoll_event settings{};
 	settings.data.ptr = monitor.get();
 	settings.events = monitor->_events;
 
 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, monitor->_fd->fd(), &settings) < 0) {
-		monitor->_lock.unlock();
-		_monitorsLock.unlock();
 		throw std::system_error(errno, std::generic_category(), "Failed to add descriptor to epoll context");
 	}
 
-	monitor->_server = this;
-
-	monitor->_lock.unlock();
-
+	// Capacity is available and shared_ptr copying does not throw, so ownership
+	// can now be published without another allocation.
 	_monitors.push_back(monitor);
-
-	_monitorsLock.unlock();
+	monitor->_server = this;
 };
 
 void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
-	bool valid = false;
-
-	_monitorsLock.lock();
-	for (size_t i = 0; i < _monitors.size(); ++i) {
-		if (_monitors[i].get() == monitor.get()) {
-			valid = true;
-			_monitorsWaitingToDie.push_back(monitor);
-			_monitors.erase(_monitors.begin() + i);
-			break;
+	{
+		std::unique_lock registryLock(_monitorsLock);
+		auto position = std::find(_monitors.begin(), _monitors.end(), monitor);
+		if (position == _monitors.end()) {
+			return;
 		}
+
+		std::unique_lock monitorLock(monitor->_lock);
+		// Deferred ownership is necessary for raw event pointers already
+		// returned by epoll_wait. Make its only allocation before epoll DEL.
+		reserveMonitorSlot(_monitorsWaitingToDie);
+		if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
+			throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
+		}
+
+		// No allocation follows the native change: shared_ptr copy/move and
+		// destruction are nonthrowing. Preserve the existing batch boundary.
+		_monitorsWaitingToDie.push_back(monitor);
+		_monitors.erase(position);
+		monitor->_server = nullptr;
 	}
-
-	if (!valid) {
-		_monitorsLock.unlock();
-		return;
-	}
-
-	if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
-		throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
-	}
-
-	monitor->_server = nullptr;
-
-	_monitorsLock.unlock();
 
 	// force an event loop wakeup (so the removal can be finalized as soon as possible)
 	eventfd_write(_wakeupFD, 1);

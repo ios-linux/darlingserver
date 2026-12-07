@@ -675,7 +675,11 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr, 
 	kr = copyinmap(src_map, src_addr, copy->cpy_kdata, (vm_size_t)len);
 	if (kr != KERN_SUCCESS) {
 		free(copy);
-		return kr;
+		// as vm_map_copyin_kernel_buffer() does: a source that cannot be read is an invalid address. macOS 26.7.3 and
+		// 10.14.4 answer KERN_INVALID_ADDRESS from mach_vm_read_overwrite() for page zero and for an address
+		// with bit 60 set (a Swift async frame pointer). Crash reporters walking a stack end the walk on it;
+		// any other error makes them give up the whole report.
+		return KERN_INVALID_ADDRESS;
 	}
 
 	if (src_destroy) {
@@ -862,6 +866,21 @@ extern void x86sim_rpcstat_add(unsigned slot, unsigned long n);
 #define X86SIM_MSTAT(n) x86sim_rpcstat_slot(400 + (n))
 #define DT_MAP_MEM_NAMED_CREATE  0x020000
 #define DT_MAP_MEM_USE_DATA_ADDR 0x100000
+// the VM_PROT_* bits of the protection of a region as the task's memory hooks report it
+static vm_prot_t dtape_prot_from_region(int protection) {
+	vm_prot_t prot = VM_PROT_NONE;
+	if (protection & dtape_memory_protection_read) {
+		prot |= VM_PROT_READ;
+	}
+	if (protection & dtape_memory_protection_write) {
+		prot |= VM_PROT_WRITE;
+	}
+	if (protection & dtape_memory_protection_execute) {
+		prot |= VM_PROT_EXECUTE;
+	}
+	return prot;
+};
+
 
 // x86Sim: whether [start, start + size) of the task holds the same bytes as the descriptor's memfd at byte_offset
 static bool dtape_region_matches_descriptor(vm_map_t map, uintptr_t start, size_t size, dtape_map_shared_descriptor_t* descriptor, uint64_t byte_offset) {
@@ -1608,6 +1627,19 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 	if (!(flags & VM_FLAGS_ANYWHERE)) memflags |= dtape_memory_flag_fixed;
 	if (flags & VM_FLAGS_OVERWRITE) memflags |= dtape_memory_flag_overwrite;
 
+	// VM_FLAGS_TPRO is otherwise accepted and has no further effect: the mapping stays as requested.
+	if ((flags & VM_FLAGS_TPRO) &&
+	    ((max_protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE) || !(cur_protection & VM_PROT_READ))) {
+		return KERN_PROTECTION_FAILURE;
+	}
+	// a size whose page-rounded end overflows, and a fixed address that is not aligned to the mask, as XNU refuses them
+	if (initial_size > UINT64_MAX - PAGE_MASK - (offset & PAGE_MASK)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (!(flags & VM_FLAGS_ANYWHERE) && (mach_vm_trunc_page(*address) & mask) != 0) {
+		return KERN_NO_SPACE;
+	}
+
 	if (!IP_VALID(port)) {
 		// anonymous memory, like mach_vm_allocate
 		addr = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size), prot, hint, memflags);
@@ -1668,6 +1700,12 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 		x86sim_rpcstat_add(412, size >> 10);
 		if (kr != KERN_SUCCESS) {
 			return kr;
+		}
+		// writable only while the contents were put in, then the protection asked for
+		if (!(prot & PROT_WRITE) &&
+		    dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dtape_byte_count_to_page_count_round_up(size), prot, false) != 0) {
+			dtape_hooks->task_free_pages(target_map->dtape_task->context, addr, dtape_byte_count_to_page_count_round_up(size));
+			return KERN_FAILURE;
 		}
 	} else {
 		addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(size), prot, hint, file_offset >> target_map->dtape_page_shift, memflags);
@@ -1793,7 +1831,19 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 		prot |= PROT_EXEC;
 	}
 
-	if (!dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot)) {
+	// Another task applies the protection itself: one of its threads does it for darlingserver, and goes on running
+	// code meanwhile (its way back from that request), as its other threads may; on macOS, the kernel applies it. A
+	// debugger that makes code writable to plant or remove a breakpoint, and executable again afterwards, would take
+	// away the execute permission of code the task runs before the debugger is done, which it cannot survive. So
+	// pages of another task that are executable now stay executable; the write permission is what the debugger needs.
+	const bool keep_executable = map != current_map();
+
+	int error = dtape_hooks->task_change_protection(map->dtape_task->context, start_memaddr, dtape_byte_count_to_page_count_round_up(protect_size), prot, keep_executable);
+	if (error == 3 /* Linux ESRCH */) {
+		// the task died (also while the call was under way): what a message to a dead task's port gets on macOS
+		return MACH_SEND_INVALID_DEST;
+	}
+	if (error != 0) {
 		return KERN_FAILURE;
 	}
 
@@ -2260,6 +2310,22 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 		memflags |= dtape_memory_flag_overwrite;
 	}
 
+	// read the source region's protection BEFORE allocating the
+	// destination. A fixed-overwrite copy can remap a page onto itself, so the
+	// allocation below would replace the source's protection with rwx and a
+	// later query would read rwx. The source must be one region spanning the
+	// whole copied range; otherwise the copy keeps the old rwx/report-rw
+	// behaviour. See the protection step after the copy.
+	const uintptr_t src_page = (uintptr_t) sysconf(_SC_PAGESIZE);
+	dtape_memory_region_info_t src_region;
+	vm_prot_t src_prot = VM_PROT_NONE;
+	bool src_uniform = size != 0 &&
+	    dtape_hooks->task_get_memory_region_info(src_map->dtape_task->context, (uintptr_t) memory_address, &src_region) &&
+	    src_region.start_address <= (uintptr_t) memory_address &&
+	    src_region.start_address + src_region.page_count * src_page >= (uintptr_t) memory_address + size;
+	if (src_uniform)
+		src_prot = dtape_prot_from_region(src_region.protection);
+
 	int prot = PROT_READ | PROT_WRITE;
 
 	// TODO: properly determine when to make memory executable by looking at the protection of the source region;
@@ -2284,11 +2350,31 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	// a successful copy-out consumes the copy
 	mem_copy = NULL;
 
-	dtape_stub_safe("Determine correct protections for copied memory");
-	*max_protection = VM_PROT_ALL;
-	// LLDB doesn't like it when we tell it that memory is executable;
-	// so don't tell it that it's executable, even if it is
-	*cur_protection = VM_PROT_READ | VM_PROT_WRITE;
+	// XNU's copy keeps the source's current protection and
+	// reports it as cur_protection, with the full maximum (measured on macOS
+	// 15: a copy of r-x __TEXT comes back cur r-x, max rwx). The destination
+	// was allocated rwx so the data could be written; tighten it to the
+	// source's protection, captured above before the allocation. Only the
+	// single uniform-region source is handled (libobjc's block trampolines
+	// copy an r-x template and only execute it; mach_vm_read-style copies take
+	// one segment). The protection is applied to exactly the destination
+	// allocation [addr, addr + round_up(size)), never beyond it. Anything else
+	// (a split source, an unreadable region, a failed change) keeps the old
+	// behaviour: left rwx, reported rw.
+	{
+		const size_t dest_pages = dtape_byte_count_to_page_count_round_up(size);
+		bool uniform = src_uniform;
+		if (uniform) {
+			int linux_prot = ((src_prot & VM_PROT_READ) ? PROT_READ : 0) |
+			    ((src_prot & VM_PROT_WRITE) ? PROT_WRITE : 0) |
+			    ((src_prot & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
+			if (linux_prot != (PROT_READ | PROT_WRITE | PROT_EXEC) &&
+			    dtape_hooks->task_change_protection(target_map->dtape_task->context, addr, dest_pages, linux_prot, false) != 0)
+				uniform = false; /* could not tighten: fall back, leave it rwx */
+		}
+		*max_protection = VM_PROT_ALL;
+		*cur_protection = uniform ? src_prot : (VM_PROT_READ | VM_PROT_WRITE);
+	}
 	*address = addr;
 
 out:

@@ -130,6 +130,7 @@ add_executable(darlingserver
 	src/process.cpp
 	src/thread.cpp
 	src/fastcontext.cpp
+	src/hw-breakpoints.cpp
 	src/utility.cpp
 	src/kqchan.cpp
 	src/async-writer.cpp
