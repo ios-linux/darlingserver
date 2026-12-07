@@ -1372,9 +1372,18 @@ void DarlingServer::Thread::_s2cWakeForDeath() {
 	if (!_s2cPin(true)) {
 		return;
 	}
-	dtape_semaphore_up(_s2cPerformSempahore);
-	dtape_semaphore_up(_s2cInterruptEnterSemaphore);
-	dtape_semaphore_up(_s2cReplySempahore);
+	// x86Sim: a kernel thread has no S2C semaphores, and an exec replaces the main thread's (process.cpp): wake only
+	// those there are
+	std::array<dtape_semaphore_t*, 3> semaphores {};
+	{
+		std::unique_lock lock(_rwlock);
+		semaphores = { _s2cPerformSempahore, _s2cInterruptEnterSemaphore, _s2cReplySempahore };
+	}
+	for (auto semaphore: semaphores) {
+		if (semaphore) {
+			dtape_semaphore_up(semaphore);
+		}
+	}
 	_s2cUnpin();
 };
 
