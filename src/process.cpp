@@ -326,18 +326,20 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 		}
 		return false;
 	} else {
-		processMemoryAccessLog.debug()
-			<< "Successfully "
-			<< (isWrite ? "wrote " : "read ")
-			<< length
-			<< " byte(s) at 0x"
-			<< std::hex << remoteAddress << std::dec
-			<< " in process "
-			<< id()
-			<< " ("
-			<< nsid()
-			<< ")"
-			<< processMemoryAccessLog.endLog;
+		if (processMemoryAccessLog.enabled(Log::Type::Debug)) {
+			processMemoryAccessLog.debug()
+				<< "Successfully "
+				<< (isWrite ? "wrote " : "read ")
+				<< length
+				<< " byte(s) at 0x"
+				<< std::hex << remoteAddress << std::dec
+				<< " in process "
+				<< id()
+				<< " ("
+				<< nsid()
+				<< ")"
+				<< processMemoryAccessLog.endLog;
+		}
 		if (errorCode) {
 			*errorCode = 0;
 		}
@@ -1524,12 +1526,12 @@ void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
 	{
 		std::unique_lock lock(_rwlock);
-		if (_dead) {
+		if (_dead.load(std::memory_order_relaxed)) {
 			return;
 		}
 
 		processLog.info() << *this << ": process dying" << processLog.endLog;
-		_dead = true;
+		_dead.store(true, std::memory_order_release);
 		threads = _threads;
 
 		// clear out all kqchannels we own
@@ -1591,8 +1593,7 @@ void DarlingServer::Process::_dispose(dtape_task_t* task) {
 };
 
 bool DarlingServer::Process::isDead() const {
-	std::shared_lock lock(_rwlock);
-	return _dead;
+	return _dead.load(std::memory_order_acquire);
 };
 
 std::vector<uint32_t> DarlingServer::Process::groups() const {

@@ -179,7 +179,7 @@ namespace DarlingServer {
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
 		std::array<uint8_t, 16> _executableUuid = {};
-		bool _dead = false;
+		std::atomic<bool> _dead{false};
 		std::shared_ptr<Process> _selfReference = nullptr;
 		std::vector<uint32_t> _groups;
 
