@@ -52,12 +52,18 @@ namespace DarlingServer {
 	 */
 	class Message {
 	private:
+		static constexpr size_t kInlineControlCapacity = 128;
+
 		struct msghdr _header;
 		struct iovec _dataDescriptor;
 		std::vector<uint8_t> _buffer;
 		struct cmsghdr* _controlHeader = nullptr;
+		alignas(struct cmsghdr) unsigned char _inlineControl[kInlineControlCapacity];
 		Address _socketAddress;
 		std::function<void()> _sendNotificationCallback = nullptr;
+
+		bool _usesInlineControl() const;
+		void _freeControlHeader(struct cmsghdr* ptr);
 
 		void _initWithOther(Message&&);
 		void _cleanupSelf();
@@ -193,6 +199,12 @@ namespace DarlingServer {
 
 		void push(Message&& message);
 		/**
+		 * Queues a message without invoking the arrival notification callback; used by the
+		 * inline epoll loop to batch replies produced during a single work-queue drain and
+		 * flush them in one sendmmsg(). Returns the new queued count.
+		 */
+		size_t pushDeferred(Message&& message);
+		/**
 		 * push(), but if nothing is queued ahead of the message, it's sent now, from the caller, under the queue's lock.
 		 * Order is kept against sendMany(), which holds the same lock through its send. The socket must be non-blocking
 		 * and message-oriented (datagram or seqpacket, as sendMany() needs too), so a send takes a whole message or none:
@@ -211,6 +223,7 @@ namespace DarlingServer {
 		void pushAndSend(Message&& message, int socket);
 
 		std::optional<Message> pop();
+		void drainTo(std::deque<Message>& out);
 
 		bool sendMany(int socket);
 		bool receiveMany(int socket);

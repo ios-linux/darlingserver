@@ -27,11 +27,28 @@
 #include <system_error>
 #include <darlingserver/logging.hpp>
 #include <cstring>
+#include <cstddef>
 #include <optional>
 #include <pthread.h>
 #include <algorithm> // x86Sim: std::clamp
 
 static DarlingServer::Log messageLog("message");
+
+namespace {
+	constexpr size_t kMinPooledBufferCapacity = 256;
+	constexpr size_t kMaxPooledBufferCapacity = 4096;
+	constexpr size_t kMaxPooledBuffers = 64;
+
+	struct ThreadLocalBufferPool {
+		std::vector<std::vector<uint8_t>> buffers;
+		bool alive = true;
+		~ThreadLocalBufferPool() {
+			alive = false;
+		}
+	};
+
+	thread_local ThreadLocalBufferPool tlsBufferPool;
+}
 
 // set by Message::initializeServerCredentials(); written once before any other thread exists
 static std::optional<struct ucred> cachedCredentials;
@@ -91,18 +108,41 @@ void DarlingServer::Address::setRawSize(size_t newRawSize) {
 	_size = newRawSize;
 };
 
+bool DarlingServer::Message::_usesInlineControl() const {
+	return _controlHeader == reinterpret_cast<const struct cmsghdr*>(_inlineControl);
+};
+
+void DarlingServer::Message::_freeControlHeader(struct cmsghdr* ptr) {
+	if (ptr && ptr != reinterpret_cast<struct cmsghdr*>(_inlineControl)) {
+		free(ptr);
+	}
+};
+
 DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std::function<void()> sendNotificationCallback):
 	_sendNotificationCallback(sendNotificationCallback)
 {
-	// allocate the data buffer first: if that throws, the destructor does not run and would not free the control buffer
+	static_assert(kInlineControlCapacity >= CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int) * 4));
+
+	// allocate (or recycle) the data buffer first: if that throws, the destructor does not run and would not free a heap control buffer
+	if (tlsBufferPool.alive && bufferSpace <= kMaxPooledBufferCapacity && !tlsBufferPool.buffers.empty()) {
+		_buffer = std::move(tlsBufferPool.buffers.back());
+		tlsBufferPool.buffers.pop_back();
+		_buffer.clear();
+	} else if (bufferSpace <= kMinPooledBufferCapacity) {
+		_buffer.reserve(kMinPooledBufferCapacity);
+	}
 	_buffer.resize(bufferSpace);
 
 	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
-	_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
-
-	if (!_controlHeader) {
-		throw std::bad_alloc();
+	if (controlLen <= sizeof(_inlineControl)) {
+		_controlHeader = reinterpret_cast<decltype(_controlHeader)>(_inlineControl);
+	} else {
+		_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+		if (!_controlHeader) {
+			throw std::bad_alloc();
+		}
 	}
+	memset(_controlHeader, 0, controlLen);
 
 	_controlHeader->cmsg_len = CMSG_LEN(sizeof(struct ucred));
 	_controlHeader->cmsg_level = SOL_SOCKET;
@@ -140,13 +180,25 @@ void DarlingServer::Message::_initWithOther(Message&& other) {
 
 	_buffer = std::move(other._buffer);
 	_socketAddress = std::move(other._socketAddress);
-	_controlHeader = std::move(other._controlHeader);
+	_header = other._header;
+
+	if (other._usesInlineControl()) {
+		size_t copyLen = std::min<size_t>(other._header.msg_controllen, sizeof(_inlineControl));
+		if (copyLen > 0) {
+			memcpy(_inlineControl, other._inlineControl, copyLen);
+		}
+		_controlHeader = reinterpret_cast<decltype(_controlHeader)>(_inlineControl);
+	} else {
+		_controlHeader = other._controlHeader;
+	}
 
 	other._controlHeader = nullptr;
+	other._header.msg_control = nullptr;
+	other._header.msg_controllen = 0;
 
-	_header = std::move(other._header);
 	_header.msg_name = &_socketAddress.raw();
 	_header.msg_iov = &_dataDescriptor;
+	_header.msg_control = _controlHeader;
 
 	_dataDescriptor.iov_base = _buffer.data();
 	_dataDescriptor.iov_len = _buffer.size();
@@ -164,8 +216,17 @@ void DarlingServer::Message::_cleanupSelf() {
 				}
 			}
 		}
-		free(_controlHeader);
+		_freeControlHeader(_controlHeader);
 		_controlHeader = nullptr;
+		_header.msg_control = nullptr;
+		_header.msg_controllen = 0;
+	}
+	if (tlsBufferPool.alive &&
+		_buffer.capacity() >= kMinPooledBufferCapacity &&
+		_buffer.capacity() <= kMaxPooledBufferCapacity &&
+		tlsBufferPool.buffers.size() < kMaxPooledBuffers) {
+		_buffer.clear();
+		tlsBufferPool.buffers.push_back(std::move(_buffer));
 	}
 };
 
@@ -224,6 +285,9 @@ DarlingServer::Message::Message(Message&& other) {
 };
 
 DarlingServer::Message& DarlingServer::Message::operator=(Message&& other) {
+	if (this == &other) {
+		return *this;
+	}
 	_cleanupSelf();
 	_initWithOther(std::move(other));
 	return *this;
@@ -359,28 +423,37 @@ void DarlingServer::Message::_ensureCredentialsHeader() {
 	auto fdHeader = _descriptorHeader();
 	auto descSpace = _descriptorSpace();
 	size_t controlLen = CMSG_SPACE(sizeof(struct ucred)) + (descSpace > 0 ? CMSG_SPACE(sizeof(int) * descSpace) : 0);
-	auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
 	auto old = _controlHeader;
 	struct cmsghdr* credHeader = nullptr;
 
-	if (!tmp) {
-		throw std::bad_alloc();
+	if (controlLen <= sizeof(_inlineControl)) {
+		alignas(struct cmsghdr) unsigned char scratch[kInlineControlCapacity];
+		memset(scratch, 0, controlLen);
+		if (descSpace > 0) {
+			auto newFdHeader = reinterpret_cast<decltype(_controlHeader)>(scratch + CMSG_SPACE(sizeof(struct ucred)));
+			memcpy(newFdHeader, fdHeader, CMSG_SPACE(sizeof(int) * descSpace));
+		}
+		_freeControlHeader(old);
+		memcpy(_inlineControl, scratch, controlLen);
+		_controlHeader = reinterpret_cast<decltype(_controlHeader)>(_inlineControl);
+	} else {
+		auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+		if (!tmp) {
+			throw std::bad_alloc();
+		}
+		memset(tmp, 0, controlLen);
+		if (descSpace > 0) {
+			auto newFdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(tmp) + CMSG_SPACE(sizeof(struct ucred)));
+			memcpy(newFdHeader, fdHeader, CMSG_SPACE(sizeof(int) * descSpace));
+		}
+		_freeControlHeader(old);
+		_controlHeader = tmp;
 	}
 
-	_controlHeader = tmp;
 	_header.msg_control = _controlHeader;
-
-	credHeader = _controlHeader;
-
-	if (descSpace > 0) {
-		auto newFdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(sizeof(struct ucred)));
-		memcpy(newFdHeader, fdHeader, CMSG_SPACE(sizeof(int) * descSpace));
-	}
-
-	free(old);
-
 	_header.msg_controllen = controlLen;
 
+	credHeader = _controlHeader;
 	credHeader->cmsg_len = CMSG_LEN(sizeof(struct ucred));
 	credHeader->cmsg_level = SOL_SOCKET;
 	credHeader->cmsg_type = SCM_CREDENTIALS;
@@ -399,39 +472,57 @@ void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
 	size_t controlLen = (credHeader ? CMSG_SPACE(sizeof(struct ucred)) : 0) + (newSpace == 0 ? 0 : CMSG_SPACE(sizeof(int) * newSpace));
 
 	if (controlLen == 0) {
-		free(_controlHeader);
+		_freeControlHeader(_controlHeader);
 		_controlHeader = nullptr;
 		_header.msg_control = nullptr;
 		_header.msg_controllen = 0;
 		return;
 	}
 
-	auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
 	auto old = _controlHeader;
 	auto oldFdHeader = _descriptorHeader();
 	struct cmsghdr* fdHeader = nullptr;
 
-	if (!tmp) {
-		throw std::bad_alloc();
-	}
-
-	_controlHeader = tmp;
-	_header.msg_control = _controlHeader;
-
-	if (credHeader) {
-		memcpy(_controlHeader, credHeader, CMSG_SPACE(sizeof(struct ucred)));
-		fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(sizeof(struct ucred)));
+	if (controlLen <= sizeof(_inlineControl)) {
+		alignas(struct cmsghdr) unsigned char scratch[kInlineControlCapacity];
+		memset(scratch, 0, controlLen);
+		auto* dst = reinterpret_cast<decltype(_controlHeader)>(scratch);
+		if (credHeader) {
+			memcpy(dst, credHeader, CMSG_SPACE(sizeof(struct ucred)));
+			fdHeader = reinterpret_cast<decltype(_controlHeader)>(scratch + CMSG_SPACE(sizeof(struct ucred)));
+		} else {
+			fdHeader = dst;
+		}
+		if (oldFdHeader && newSpace > 0) {
+			memcpy(CMSG_DATA(fdHeader), CMSG_DATA(oldFdHeader), sizeof(int) * (oldSpace < newSpace ? oldSpace : newSpace));
+		}
+		_freeControlHeader(old);
+		memcpy(_inlineControl, scratch, controlLen);
+		_controlHeader = reinterpret_cast<decltype(_controlHeader)>(_inlineControl);
+		fdHeader = credHeader
+			? reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(sizeof(struct ucred)))
+			: _controlHeader;
 	} else {
-		fdHeader = _controlHeader;
+		auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+		if (!tmp) {
+			throw std::bad_alloc();
+		}
+		memset(tmp, 0, controlLen);
+		if (credHeader) {
+			memcpy(tmp, credHeader, CMSG_SPACE(sizeof(struct ucred)));
+			fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(tmp) + CMSG_SPACE(sizeof(struct ucred)));
+		} else {
+			fdHeader = tmp;
+		}
+		// the descriptors pushed so far stay (the new header is written over the same layout below)
+		if (oldFdHeader && newSpace > 0) {
+			memcpy(CMSG_DATA(fdHeader), CMSG_DATA(oldFdHeader), sizeof(int) * (oldSpace < newSpace ? oldSpace : newSpace));
+		}
+		_freeControlHeader(old);
+		_controlHeader = tmp;
 	}
 
-	// the descriptors pushed so far stay (the new header is written over the same layout below)
-	if (oldFdHeader && newSpace > 0) {
-		memcpy(CMSG_DATA(fdHeader), CMSG_DATA(oldFdHeader), sizeof(int) * (oldSpace < newSpace ? oldSpace : newSpace));
-	}
-
-	free(old);
-
+	_header.msg_control = _controlHeader;
 	_header.msg_controllen = controlLen;
 
 	if (newSpace > 0) {
@@ -525,6 +616,12 @@ void DarlingServer::MessageQueue::push(Message&& message) {
 	}
 };
 
+size_t DarlingServer::MessageQueue::pushDeferred(Message&& message) {
+	std::scoped_lock lock(_lock);
+	_messages.push_back(std::move(message));
+	return _messages.size();
+};
+
 void DarlingServer::MessageQueue::_notifyIfNotEmpty() {
 	std::unique_lock lock(_lock);
 
@@ -572,6 +669,18 @@ std::optional<DarlingServer::Message> DarlingServer::MessageQueue::pop() {
 	}
 };
 
+void DarlingServer::MessageQueue::drainTo(std::deque<Message>& out) {
+	std::scoped_lock lock(_lock);
+	if (out.empty()) {
+		out.swap(_messages);
+	} else {
+		while (!_messages.empty()) {
+			out.push_back(std::move(_messages.front()));
+			_messages.pop_front();
+		}
+	}
+};
+
 bool DarlingServer::MessageQueue::sendMany(int socket) {
 	std::scoped_lock lock(_lock);
 	return _sendManyLocked(socket);
@@ -612,11 +721,16 @@ bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
 
 			// some systems report EINVAL when sending to an address filled with null bytes.
 			auto address = reinterpret_cast<sockaddr_un*>(mmsgs[i].msg_hdr.msg_name);
-			bool isAddressEmpty = true;
-			for (size_t j = 0; j < sizeof(address->sun_path); ++j) {
-				if (address->sun_path[j] != '\0') {
-					isAddressEmpty = false;
-					break;
+			bool isAddressEmpty = (!address) || (mmsgs[i].msg_hdr.msg_namelen <= offsetof(struct sockaddr_un, sun_path));
+			if (!isAddressEmpty && address->sun_path[0] == '\0' && address->sun_path[1] == '\0') {
+				isAddressEmpty = true;
+				size_t pathBytes = std::min<size_t>(sizeof(address->sun_path),
+					mmsgs[i].msg_hdr.msg_namelen - offsetof(struct sockaddr_un, sun_path));
+				for (size_t j = 2; j < pathBytes; ++j) {
+					if (address->sun_path[j] != '\0') {
+						isAddressEmpty = false;
+						break;
+					}
 				}
 			}
 			if (isAddressEmpty) {

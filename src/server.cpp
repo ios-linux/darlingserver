@@ -744,6 +744,10 @@ static uint64_t monotonicNs() {
 	#define DSERVER_SPIN_US_DEFAULT 20
 #endif
 
+#ifndef DSERVER_BURST_SPIN_US_DEFAULT
+	#define DSERVER_BURST_SPIN_US_DEFAULT 12
+#endif
+
 void DarlingServer::Server::start() {
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
@@ -757,6 +761,18 @@ void DarlingServer::Server::start() {
 		}
 		_spinNs = us * 1000;
 	}
+	{
+		const char* burstSpin = getenv("DSERVER_BURST_SPIN_US");
+		unsigned long us = DSERVER_BURST_SPIN_US_DEFAULT;
+		if (burstSpin && *burstSpin) {
+			char* end = nullptr;
+			unsigned long v = strtoul(burstSpin, &end, 10);
+			if (end && *end == '\0' && v <= 200) {
+				us = v;
+			}
+		}
+		_burstSpinNs = us * 1000;
+	}
 
 	Thread::interruptDisable();
 	dtape_init(&DTapeHooks::dtape_hooks);
@@ -768,18 +784,36 @@ void DarlingServer::Server::start() {
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
 
+	std::deque<Message> incomingBatch;
+	bool hasInboxMessages = false;
+	uint32_t burstStreak = 0;
+	uint64_t lastBurstNs = 0;
+	uint32_t consecutiveSpinBypasses = 0;
+	uint64_t spinBypassStartNs = 0;
+
 	while (true) {
+		bool gotCall = false;
+		size_t batchCount = 0;
+
 		if (_canRead) {
 			_canRead = _inbox.receiveMany(_listenerSocket);
+			hasInboxMessages = true;
+		}
 
-			bool gotCall = false;
-			while (auto msg = _inbox.pop()) {
+		if (hasInboxMessages) {
+			hasInboxMessages = false;
+			_inbox.drainTo(incomingBatch);
+
+			while (!incomingBatch.empty()) {
+				Message msg = std::move(incomingBatch.front());
+				incomingBatch.pop_front();
 				gotCall = true;
+				++batchCount;
 				// TODO: this could be done concurrently
-				auto senderPid = msg->pid();
+				auto senderPid = msg.pid();
 				std::shared_ptr<DarlingServer::Call> call;
 				try {
-					call = DarlingServer::Call::callFromMessage(std::move(*msg));
+					call = DarlingServer::Call::callFromMessage(std::move(msg));
 				} catch (const std::exception& e) {
 					serverLog.warning() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
 					continue;
@@ -794,8 +828,13 @@ void DarlingServer::Server::start() {
 		}
 
 		// x86Sim: inline mode: run the microthreads the messages (and the last wakeup's timers and monitors) made
-		// runnable, here on the epoll thread. Their replies leave from here directly (sendMessage).
+		// runnable, here on the epoll thread. Replies batch in _outbox during drain() and flush in one sendmmsg() below.
 		if (_workQueue.isInline()) {
+			struct RunningInlineGuard {
+				bool prev;
+				RunningInlineGuard(): prev(runningInline) { runningInline = true; }
+				~RunningInlineGuard() { runningInline = prev; }
+			} guard;
 			_workQueue.drain();
 		}
 
@@ -805,6 +844,56 @@ void DarlingServer::Server::start() {
 				// the socket is full: watch for room (re-arming re-evaluates it, so room made since the send is seen)
 				_setListenerWriteInterest(true);
 			}
+		}
+
+		// x86Sim: burst-only post-reply poll/micro-spin when unconditional DSERVER_SPIN_US is 0.
+		// Only arms once consecutive RPCs arrive within 60 us (or multi-message batch), capped at 8
+		// consecutive bypasses / 250 us so timers, monitors, and wakeups are never starved.
+		if (gotCall && _spinNs == 0 && _burstSpinNs > 0 && _workQueue.isInline()) {
+			const uint64_t now = monotonicNs();
+			if (batchCount >= 2 || (lastBurstNs != 0 && (now - lastBurstNs) <= 60000ull)) {
+				if (burstStreak < 64) {
+					++burstStreak;
+				}
+			} else {
+				burstStreak = 1;
+			}
+			lastBurstNs = now;
+
+			const uint64_t deadline = _currentTimerDeadline.load(std::memory_order_acquire);
+			const bool timerSafe = (deadline == 0 || now + 50000ull < deadline);
+			const bool bypassAllowed = (consecutiveSpinBypasses < 8) &&
+				(consecutiveSpinBypasses == 0 || (now - spinBypassStartNs) < 250000ull);
+
+			if (burstStreak >= 3 && _canWrite && !_wakeupFired && timerSafe && bypassAllowed) {
+				if (consecutiveSpinBypasses == 0) {
+					spinBypassStartNs = now;
+				}
+				const uint64_t spinUntil = now + _burstSpinNs;
+				bool gotBurst = false;
+				while (true) {
+					_canRead = _inbox.receiveMany(_listenerSocket);
+					if (!_inbox.empty()) {
+						gotBurst = true;
+						break;
+					}
+					if (monotonicNs() >= spinUntil) {
+						break;
+					}
+#if defined(__x86_64__) || defined(__i386__)
+					for (int i = 0; i < 32; i++) {
+						__builtin_ia32_pause();
+					}
+#endif
+				}
+				if (gotBurst) {
+					hasInboxMessages = true;
+					++consecutiveSpinBypasses;
+					continue;
+				}
+			}
+		} else if (!gotCall) {
+			burstStreak = 0;
 		}
 
 		// x86Sim: reset and re-arm the eventfd only when it fired or what it should be armed with changed: before, every
@@ -828,9 +917,15 @@ void DarlingServer::Server::start() {
 
 		struct epoll_event events[16];
 
-		// x86Sim: right after a call, look again without sleeping (see _spinNs)
+		// x86Sim: right after a call, look again without sleeping (see _spinNs); never block if _canRead is still set
+		const bool mustNotBlock = _canRead;
 		const bool spinning = _spinNs && (monotonicNs() - _lastCallNs) < _spinNs;
-		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : -1);
+		int ret = epoll_wait(_epollFD, events, 16, (spinning || mustNotBlock) ? 0 : -1);
+		consecutiveSpinBypasses = 0;
+
+		if (ret == 0 && mustNotBlock) {
+			continue;
+		}
 
 		if (ret == 0 && spinning) {
 			// about 0.4 us between looks: fewer syscalls, and the core's other hardware thread (often the client that
@@ -1121,9 +1216,18 @@ void DarlingServer::Server::_setListenerWriteInterest(bool interested) {
 	_listenerWriteInterest = interested;
 };
 
-// A reply leaves from the replying thread (the worker), saving the epoll thread a wakeup; when the outbox has messages
-// waiting, or the socket is full, it's queued for the epoll thread as before. Measured with one worker
-// (DSERVER_SINGLE_THREADED): with many, each worker holds the outbox lock across its own send.
+// A reply leaves from the replying thread (the worker), saving the epoll thread a wakeup; when running inline
+// inside Server::start()'s _workQueue.drain(), replies defer into _outbox and flush together in one sendmmsg()
+// right after drain() (or every 16 replies during a large drain).
 void DarlingServer::Server::sendMessage(Message&& message) {
+	if (runningInline) {
+		if (_outbox.pushDeferred(std::move(message)) >= 16 && _canWrite) {
+			_canWrite = _outbox.sendMany(_listenerSocket);
+			if (!_canWrite) {
+				_setListenerWriteInterest(true);
+			}
+		}
+		return;
+	}
 	_outbox.pushOrSend(std::move(message), _listenerSocket);
 };

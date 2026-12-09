@@ -20,6 +20,7 @@
 #ifndef _DARLINGSERVER_SERVER_HPP_
 #define _DARLINGSERVER_SERVER_HPP_
 
+#include <atomic>
 #include <string>
 #include <sys/epoll.h>
 #include <thread>
@@ -56,9 +57,10 @@ namespace DarlingServer {
 		// woken for it cost about 2 us of a ~5 us call. Default 20 us (about 0.5-1% of a core on an idle phone);
 		// DSERVER_SPIN_US in darlingserver's environment sets it (0: always sleep, as before).
 		uint64_t _spinNs = 0;
+		uint64_t _burstSpinNs = 0;
 		uint64_t _lastCallNs = 0;
 		int _timerFD;
-		uint64_t _currentTimerDeadline = 0;
+		std::atomic<uint64_t> _currentTimerDeadline{0};
 		std::mutex _timerLock;
 		std::vector<std::shared_ptr<Monitor>> _monitors;
 		std::vector<std::shared_ptr<Monitor>> _monitorsWaitingToDie;
