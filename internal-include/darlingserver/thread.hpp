@@ -170,7 +170,7 @@ namespace DarlingServer {
 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
 		// replies the client pushed back for an interrupt_enter we haven't started handling yet (pending or in `_pendingInterrupts`)
 		std::deque<Message> _pendingSavedReplies;
-		bool _dead = false;
+		std::atomic<bool> _dead{false};
 		bool _releaseScheduled = false; // x86Sim (willi/darlingserver#10)
 		std::shared_ptr<Thread> _selfReference = nullptr;
 

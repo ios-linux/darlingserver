@@ -417,6 +417,13 @@ DarlingServer::Address DarlingServer::Thread::address() const {
 };
 
 void DarlingServer::Thread::setAddress(Address address) {
+	{
+		std::shared_lock lock(_rwlock);
+		if (_address.rawSize() == address.rawSize() &&
+			std::memcmp(&_address.raw(), &address.raw(), _address.rawSize()) == 0) {
+			return;
+		}
+	}
 	std::unique_lock lock(_rwlock);
 	_address = address;
 };
@@ -2035,12 +2042,12 @@ void DarlingServer::Thread::notifyDead() {
 
 	{
 		std::unique_lock lock(_rwlock);
-		if (_dead) {
+		if (_dead.load(std::memory_order_relaxed)) {
 			return;
 		}
 
 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
-		_dead = true;
+		_dead.store(true, std::memory_order_release);
 
 		// the thread's TSD may be unmapped from now on
 		_cancelMarkedAddress = 0;
@@ -2069,8 +2076,7 @@ void DarlingServer::Thread::notifyDead() {
 };
 
 bool DarlingServer::Thread::isDead() const {
-	std::shared_lock lock(_rwlock);
-	return _dead;
+	return _dead.load(std::memory_order_acquire);
 };
 
 void DarlingServer::Thread::_dispose() {
