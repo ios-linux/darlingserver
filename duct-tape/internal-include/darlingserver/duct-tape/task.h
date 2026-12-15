@@ -40,5 +40,6 @@ static dtape_task_t* dtape_task_for_xnu_task(task_t xnu_task) {
 };
 
 void dtape_task_init(void);
+void dtape_task_release_borrowed(dtape_task_t* task);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_TASK_H_
