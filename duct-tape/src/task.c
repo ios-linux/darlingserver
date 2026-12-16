@@ -226,6 +226,14 @@ void dtape_task_dying(dtape_task_t* task) {
 	task_unlock(&task->xnu_task);
 
 	ipc_space_terminate(task->xnu_task.itk_space);
+
+	// Wake any caller waiting in task_info(TASK_DYLD_INFO) (darwinkit#36).
+	// Always unlock dyld_info_lock before dtape_condvar_signal to match condvar lock order.
+	if (current_thread() != NULL) {
+		dtape_mutex_lock(&task->dyld_info_lock);
+		dtape_mutex_unlock(&task->dyld_info_lock);
+	}
+	dtape_condvar_signal(&task->dyld_info_condvar, SIZE_MAX);
 };
 
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length) {
@@ -259,11 +267,16 @@ bool dtape_task_try_resume(dtape_task_t* task) {
 	return false;
 };
 
-// x86Sim (#207): drops a reference taken for a short while (dtape_memory_sweep_tick). task_deallocate would take the
-// count going back to 1 for the importance link's last hold and disconnect a live task's importance.
+// x86Sim (#207, darwinkit#36): drops a reference taken for a short while (dtape_memory_sweep_tick).
+// For a live task, count == 1 is the importance link's hold and must stay connected; if the task died
+// concurrently while borrowed (!active), task_deallocate() saw count == 2 and skipped disconnect, so
+// we must disconnect importance here to avoid a permanent ref-cycle leak.
 void dtape_task_release_borrowed(dtape_task_t* task) {
-	if (os_ref_release(&task->xnu_task.ref_count) == 0) {
+	os_ref_count_t count = os_ref_release(&task->xnu_task.ref_count);
+	if (count == 0) {
 		dtape_task_destroy(task);
+	} else if (count == 1 && !task->xnu_task.active && IIT_NULL != task->xnu_task.task_imp_base) {
+		ipc_importance_disconnect_task(&task->xnu_task);
 	}
 };
 
@@ -659,10 +672,15 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 
 			dtape_mutex_lock(&task->dyld_info_lock);
 
-			while (task->dyld_info_addr == 0 && task->dyld_info_length == 0) {
+			while (task->dyld_info_addr == 0 && task->dyld_info_length == 0 && task->xnu_task.active) {
 				dtape_log_debug("going to wait for dyld info for task %p (%d)", task, task->saved_pid);
 				dtape_condvar_wait(&task->dyld_info_condvar, &task->dyld_info_lock);
 				dtape_log_debug("awoken from dyld info wait for task %p (%d)", task, task->saved_pid);
+			}
+
+			if (task->dyld_info_addr == 0 && task->dyld_info_length == 0 && !task->xnu_task.active) {
+				dtape_mutex_unlock(&task->dyld_info_lock);
+				return KERN_INVALID_ARGUMENT;
 			}
 
 			info->all_image_info_addr = task->dyld_info_addr;

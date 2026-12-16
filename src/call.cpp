@@ -1929,6 +1929,7 @@ void DarlingServer::Call::DebugListPorts::processCall() {
 
 				return true;
 			}, &pipes[1]);
+			close(pipes[1]);
 		}
 	} else {
 		code = -ESRCH;
@@ -1960,6 +1961,7 @@ void DarlingServer::Call::DebugListMembers::processCall() {
 
 				return true;
 			}, &pipes[1]);
+			close(pipes[1]);
 		}
 	} else {
 		code = -ESRCH;
@@ -1989,6 +1991,7 @@ void DarlingServer::Call::DebugListMessages::processCall() {
 
 				return true;
 			}, &pipes[1]);
+			close(pipes[1]);
 		}
 	} else {
 		code = -ESRCH;

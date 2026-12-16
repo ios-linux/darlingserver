@@ -73,9 +73,14 @@ namespace DarlingServer {
 				return (*it2).second;
 			}
 
-			_registeringWithLockHeld = true;
-			auto entry = entryFactory();
-			_registeringWithLockHeld = false;
+			std::shared_ptr<Entry> entry;
+			{
+				struct RegisteringGuard {
+					RegisteringGuard() { _registeringWithLockHeld = true; }
+					~RegisteringGuard() { _registeringWithLockHeld = false; }
+				} registeringGuard;
+				entry = entryFactory();
+			}
 
 			if (!entry) {
 				return nullptr;

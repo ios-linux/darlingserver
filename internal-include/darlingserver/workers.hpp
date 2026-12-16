@@ -118,6 +118,7 @@ namespace DarlingServer {
 
 				// if we failed to find any work items, let's die
 				if (!waitResult) {
+					--_threadsAvailable;
 					auto thisThread = std::move(_workerThreads[std::this_thread::get_id()]);
 					_workerThreads.erase(thisThread.get_id());
 					thisThread.detach();

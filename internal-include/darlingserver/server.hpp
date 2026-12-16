@@ -52,6 +52,7 @@ namespace DarlingServer {
 		// x86Sim: what the eventfd is armed with now, and whether it fired since (the loop re-arms only then)
 		uint32_t _wakeupEvents = 0;
 		bool _wakeupFired = true;
+		std::thread::id _epollThreadId;
 		// x86Sim: the main loop looks for work without sleeping (epoll_wait with a zero timeout) for _spinNs after the
 		// last call came in, as the next call of a busy client mostly comes within a few microseconds: sleeping and being
 		// woken for it cost about 2 us of a ~5 us call. Default 20 us (about 0.5-1% of a core on an idle phone);

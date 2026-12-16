@@ -106,6 +106,7 @@ struct dtape_thread {
 	dtape_mutex_t suspension_mutex;
 
 	dtape_condvar_t suspension_condvar;
+	dtape_condvar_t wait_timer_condvar;
 	// protects suspend_count, `parked_suspended` and `suspension_dying`, and is held from the suspend_count check in
 	// dtape_thread_wait_while_user_suspended() until the microthread has been suspended
 	libsimple_lock_t suspension_gate;

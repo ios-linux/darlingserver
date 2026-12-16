@@ -460,7 +460,11 @@ struct DTapeHooks {
 	};
 
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
-		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		try {
+			return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		} catch (...) {
+			return 0;
+		}
 	};
 
 	static bool dtape_hook_task_get_region_residency(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages) {
@@ -749,6 +753,7 @@ static uint64_t monotonicNs() {
 #endif
 
 void DarlingServer::Server::start() {
+	_epollThreadId = std::this_thread::get_id();
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
 		unsigned long us = DSERVER_SPIN_US_DEFAULT;
@@ -827,6 +832,25 @@ void DarlingServer::Server::start() {
 			}
 		}
 
+		// x86Sim (darwinkit#36): reset and re-arm _wakeupFD BEFORE draining inline work and sending replies so
+		// any external thread (e.g. blockingWorkQueue) writing _wakeupFD during or after drain()/sendMany()
+		// cannot have its wakeup eaten before epoll_wait().
+		uint32_t wantWakeup = (_canWrite || _workQueue.isInline()) ? (EPOLLIN | EPOLLONESHOT) : 0;
+		if (_wakeupFired || wantWakeup != _wakeupEvents) {
+			eventfd_t value;
+			eventfd_read(_wakeupFD, &value);
+
+			struct epoll_event settings;
+			settings.data.ptr = &_wakeupFD;
+			settings.events = wantWakeup;
+
+			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
+				throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
+			}
+			_wakeupEvents = wantWakeup;
+			_wakeupFired = false;
+		}
+
 		// x86Sim: inline mode: run the microthreads the messages (and the last wakeup's timers and monitors) made
 		// runnable, here on the epoll thread. Replies batch in _outbox during drain() and flush in one sendmmsg() below.
 		if (_workQueue.isInline()) {
@@ -896,23 +920,17 @@ void DarlingServer::Server::start() {
 			burstStreak = 0;
 		}
 
-		// x86Sim: reset and re-arm the eventfd only when it fired or what it should be armed with changed: before, every
-		// loop iteration (every RPC) made an eventfd read and an epoll_ctl even though nothing had written it
-		uint32_t wantWakeup = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
-		if (_wakeupFired || wantWakeup != _wakeupEvents) {
-			// reset the eventfd by reading from it
-			eventfd_t value;
-			eventfd_read(_wakeupFD, &value);
-
+		// If _canWrite transitioned to false above in non-inline mode, disarm _wakeupFD so we don't spin on wakeups.
+		uint32_t postWakeup = (_canWrite || _workQueue.isInline()) ? (EPOLLIN | EPOLLONESHOT) : 0;
+		if (postWakeup != _wakeupEvents) {
 			struct epoll_event settings;
 			settings.data.ptr = &_wakeupFD;
-			settings.events = wantWakeup;
+			settings.events = postWakeup;
 
 			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
 				throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
 			}
-			_wakeupEvents = wantWakeup;
-			_wakeupFired = false;
+			_wakeupEvents = postWakeup;
 		}
 
 		struct epoll_event events[16];
@@ -1075,6 +1093,9 @@ void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
 		return;
 	}
 	_workQueue.push(thread);
+	if (_workQueue.isInline() && std::this_thread::get_id() != _epollThreadId) {
+		eventfd_write(_wakeupFD, 1);
+	}
 };
 
 void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {

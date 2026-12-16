@@ -96,6 +96,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	LIST_INIT(&thread->user_states);
 	dtape_mutex_init(&thread->suspension_mutex);
 	dtape_condvar_init(&thread->suspension_condvar);
+	dtape_condvar_init(&thread->wait_timer_condvar);
 	memset(&thread->xnu_thread, 0, sizeof(thread->xnu_thread));
 	memset(&thread->kwe, 0, sizeof(thread->kwe));
 	thread->uu_flag = 0;
@@ -180,7 +181,15 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 		}
 	}
 
-	while (thread->xnu_thread.wait_timer_active > 0);
+	while (thread->xnu_thread.wait_timer_active > 0) {
+		if (current_thread() != NULL) {
+			dtape_condvar_wait(&thread->wait_timer_condvar, &thread->xnu_thread.mutex.dtape_mutex);
+		} else {
+			thread_unlock(&thread->xnu_thread);
+			sched_yield();
+			thread_lock(&thread->xnu_thread);
+		}
+	}
 
 	// pull the thread from any waitqs it might have been waiting on
 	thread->xnu_thread.state |= TH_TERMINATE;
@@ -671,7 +680,7 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	// a thread that has not parked yet sees this and doesn't (see dtape_thread_wait_while_user_suspended());
 	// one that has is resumed by the caller
 	libsimple_lock_lock(&thread->suspension_gate);
-	thread->suspension_dying = true;
+	__atomic_store_n(&thread->suspension_dying, true, __ATOMIC_RELEASE);
 	thread_lock(&thread->xnu_thread);
 	// see dtape_thread_sigexc_enter()
 	dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
@@ -681,6 +690,15 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	thread_unlock(&thread->xnu_thread);
 	libsimple_lock_unlock(&thread->suspension_gate);
+
+	// Wake any caller blocked in thread_wait() now that this thread is dying (darwinkit#36).
+	// Never call dtape_mutex_lock() from the epoll thread (current_thread() == NULL) and never hold
+	// suspension_mutex across dtape_condvar_signal() (avoids lock-order inversion with dtape_condvar_wait).
+	if (current_thread() != NULL) {
+		dtape_mutex_lock(&thread->suspension_mutex);
+		dtape_mutex_unlock(&thread->suspension_mutex);
+	}
+	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
 	// x86Sim (willi/darlingserver#10): off its task's thread list, as XNU's thread_terminate_daemon() takes a terminated
 	// thread: task_threads() no longer lists it. A dead thread kept until its process dies is released later, and
@@ -2135,7 +2153,7 @@ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 	// for its exception to be handled. the latter matters for exception handlers that suspend the faulting thread
 	// before they reply; the thread can't take the suspension signal before it has the reply.
 	dtape_mutex_lock(&thread->suspension_mutex);
-	while (!thread->waiting_suspended && !thread->processing_signal) {
+	while (!thread->waiting_suspended && !thread->processing_signal && !__atomic_load_n(&thread->suspension_dying, __ATOMIC_ACQUIRE)) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);
@@ -2429,6 +2447,7 @@ thread_timer_expire(
 			thread->wait_timer_is_set = FALSE;
 			clear_wait_internal(thread, THREAD_TIMED_OUT);
 		}
+		dtape_condvar_signal(&dtape_thread_for_xnu_thread(thread)->wait_timer_condvar, SIZE_MAX);
 	}
 	thread_unlock(thread);
 	splx(s);
