@@ -80,6 +80,7 @@ int DarlingServer::Kqchan::setup() {
 		int ret = errno;
 		throw std::system_error(ret, std::generic_category());
 	}
+	_socketFd.store(fds[0], std::memory_order_release);
 
 	std::weak_ptr<Kqchan> weakThis = sharedFromRoot();
 
@@ -165,8 +166,9 @@ int DarlingServer::Kqchan::setup() {
 };
 
 void DarlingServer::Kqchan::_sendMessage(Message&& message) {
-	if (_socket) {
-		_outbox.pushOrSend(std::move(message), _socket->fd());
+	int fd = _socketFd.load(std::memory_order_acquire);
+	if (fd >= 0) {
+		_outbox.pushOrSend(std::move(message), fd);
 	} else {
 		_outbox.push(std::move(message));
 	}
@@ -1126,7 +1128,7 @@ void DarlingServer::Kqchan::Process::_notify(uint32_t event, int64_t data) {
 	{
 		std::unique_lock lock(_mutex);
 		_events.push_back(std::move(newEvent));
-		if (_socket) {
+		if (_socketFd.load(std::memory_order_acquire) >= 0) {
 			_sendNotification();
 		}
 	}

@@ -1,6 +1,7 @@
 #ifndef _DARLINGSERVER_KQCHAN_HPP_
 #define _DARLINGSERVER_KQCHAN_HPP_
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <deque>
@@ -34,6 +35,7 @@ namespace DarlingServer {
 		uint64_t _debugID;
 		std::weak_ptr<DarlingServer::Process> _process;
 		std::shared_ptr<FD> _socket;
+		std::atomic<int> _socketFd{-1};
 		std::shared_ptr<Monitor> _monitor;
 		// one slot: the peer, a libkqueue filter, sends a request and waits for its reply
 		MessageQueue _inbox{1};

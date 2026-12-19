@@ -50,7 +50,6 @@
 static DarlingServer::Server* sharedInstancePointer = nullptr;
 static DarlingServer::Log serverLog("server");
 static DarlingServer::Log codeSigningLog("codesign");
-static thread_local bool runningInline = false;
 
 struct DTapeHooks {
 	static void dtape_hook_thread_suspend(void* thread_context, dtape_thread_continuation_callback_f continuationCallback, void* continuationContext, libsimple_lock_t* unlockMe) {
@@ -816,6 +815,7 @@ void DarlingServer::Server::start() {
 	uint64_t lastBurstNs = 0;
 	uint32_t consecutiveSpinBypasses = 0;
 	uint64_t spinBypassStartNs = 0;
+	uint64_t nextWriteRetryNs = 0;
 
 	while (true) {
 		bool gotCall = false;
@@ -970,12 +970,38 @@ void DarlingServer::Server::start() {
 			sendRetryMs = unwritableRetryMs;
 		}
 
-		int ret = epoll_wait(_epollFD, events, 16, (spinning || mustNotBlock) ? 0 : sendRetryMs);
+		if (sendRetryMs >= 0) {
+			const uint64_t now = monotonicNs();
+			const uint64_t retryDelayNs = static_cast<uint64_t>(sendRetryMs) * 1000000ull;
+			if (nextWriteRetryNs == 0) {
+				nextWriteRetryNs = now + retryDelayNs;
+			} else if (now >= nextWriteRetryNs) {
+				// Retry deadline elapsed even under sustained _canRead / spinning: force a send retry next pass.
+				_canWrite = true;
+				nextWriteRetryNs = 0;
+				continue;
+			}
+		} else {
+			nextWriteRetryNs = 0;
+		}
+
+		int waitTimeoutMs = -1;
+		if (spinning || mustNotBlock) {
+			waitTimeoutMs = 0;
+		} else if (sendRetryMs >= 0) {
+			const uint64_t now = monotonicNs();
+			waitTimeoutMs = (now >= nextWriteRetryNs)
+				? 0
+				: std::max(1, static_cast<int>((nextWriteRetryNs - now + 999999ull) / 1000000ull));
+		}
+
+		int ret = epoll_wait(_epollFD, events, 16, waitTimeoutMs);
 		consecutiveSpinBypasses = 0;
 
 		if (!spinning && !mustNotBlock && sendRetryMs >= 0) {
 			// retry on every wake-up, not only on a timeout: other events can come more often than the retry time
 			_canWrite = true;
+			nextWriteRetryNs = 0;
 			if (ret == 0) {
 				continue;
 			}

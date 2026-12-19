@@ -40,11 +40,16 @@ namespace {
 	constexpr size_t kMaxPooledBufferCapacity = 4096;
 	constexpr size_t kMaxPooledBuffers = 64;
 
+	thread_local bool tlsBufferPoolAlive = false;
+
 	struct ThreadLocalBufferPool {
 		std::vector<std::vector<uint8_t>> buffers;
-		bool alive = true;
+		ThreadLocalBufferPool() {
+			buffers.reserve(kMaxPooledBuffers);
+			tlsBufferPoolAlive = true;
+		}
 		~ThreadLocalBufferPool() {
-			alive = false;
+			tlsBufferPoolAlive = false;
 		}
 	};
 
@@ -125,8 +130,20 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
 	static_assert(kInlineControlCapacity >= CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int) * 4));
 
 	// allocate (or recycle) the data buffer first: if that throws, the destructor does not run and would not free a heap control buffer
-	if (tlsBufferPool.alive && bufferSpace <= kMaxPooledBufferCapacity && !tlsBufferPool.buffers.empty()) {
-		_buffer = std::move(tlsBufferPool.buffers.back());
+	if (tlsBufferPoolAlive && bufferSpace <= kMaxPooledBufferCapacity && !tlsBufferPool.buffers.empty()) {
+		size_t pick = tlsBufferPool.buffers.size() - 1;
+		if (tlsBufferPool.buffers[pick].capacity() < bufferSpace) {
+			for (size_t i = pick; i > 0; --i) {
+				if (tlsBufferPool.buffers[i - 1].capacity() >= bufferSpace) {
+					pick = i - 1;
+					break;
+				}
+			}
+		}
+		_buffer = std::move(tlsBufferPool.buffers[pick]);
+		if (pick + 1 < tlsBufferPool.buffers.size()) {
+			tlsBufferPool.buffers[pick] = std::move(tlsBufferPool.buffers.back());
+		}
 		tlsBufferPool.buffers.pop_back();
 		_buffer.clear();
 	} else if (bufferSpace <= kMinPooledBufferCapacity) {
@@ -222,10 +239,11 @@ void DarlingServer::Message::_cleanupSelf() {
 		_header.msg_control = nullptr;
 		_header.msg_controllen = 0;
 	}
-	if (tlsBufferPool.alive &&
+	if (tlsBufferPoolAlive &&
 		_buffer.capacity() >= kMinPooledBufferCapacity &&
 		_buffer.capacity() <= kMaxPooledBufferCapacity &&
-		tlsBufferPool.buffers.size() < kMaxPooledBuffers) {
+		tlsBufferPool.buffers.size() < kMaxPooledBuffers &&
+		tlsBufferPool.buffers.size() < tlsBufferPool.buffers.capacity()) {
 		_buffer.clear();
 		tlsBufferPool.buffers.push_back(std::move(_buffer));
 	}
@@ -444,7 +462,7 @@ void DarlingServer::Message::_ensureCredentialsHeader() {
 		memset(scratch, 0, controlLen);
 		if (descSpace > 0) {
 			auto newFdHeader = reinterpret_cast<decltype(_controlHeader)>(scratch + CMSG_SPACE(sizeof(struct ucred)));
-			memcpy(newFdHeader, fdHeader, CMSG_SPACE(sizeof(int) * descSpace));
+			memcpy(newFdHeader, fdHeader, fdHeader->cmsg_len);
 		}
 		_freeControlHeader(old);
 		memcpy(_inlineControl, scratch, controlLen);
@@ -457,7 +475,7 @@ void DarlingServer::Message::_ensureCredentialsHeader() {
 		memset(tmp, 0, controlLen);
 		if (descSpace > 0) {
 			auto newFdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(tmp) + CMSG_SPACE(sizeof(struct ucred)));
-			memcpy(newFdHeader, fdHeader, CMSG_SPACE(sizeof(int) * descSpace));
+			memcpy(newFdHeader, fdHeader, fdHeader->cmsg_len);
 		}
 		_freeControlHeader(old);
 		_controlHeader = tmp;
@@ -738,14 +756,16 @@ bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
 			// some systems report EINVAL when sending to an address filled with null bytes.
 			auto address = reinterpret_cast<sockaddr_un*>(mmsgs[i].msg_hdr.msg_name);
 			bool isAddressEmpty = (!address) || (mmsgs[i].msg_hdr.msg_namelen <= offsetof(struct sockaddr_un, sun_path));
-			if (!isAddressEmpty && address->sun_path[0] == '\0' && address->sun_path[1] == '\0') {
-				isAddressEmpty = true;
+			if (!isAddressEmpty) {
 				size_t pathBytes = std::min<size_t>(sizeof(address->sun_path),
 					mmsgs[i].msg_hdr.msg_namelen - offsetof(struct sockaddr_un, sun_path));
-				for (size_t j = 2; j < pathBytes; ++j) {
-					if (address->sun_path[j] != '\0') {
-						isAddressEmpty = false;
-						break;
+				if (address->sun_path[0] == '\0' && (pathBytes == 1 || address->sun_path[1] == '\0')) {
+					isAddressEmpty = true;
+					for (size_t j = 2; j < pathBytes; ++j) {
+						if (address->sun_path[j] != '\0') {
+							isAddressEmpty = false;
+							break;
+						}
 					}
 				}
 			}

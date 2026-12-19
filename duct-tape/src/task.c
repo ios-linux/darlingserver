@@ -512,8 +512,8 @@ void dtape_task_destroy(dtape_task_t* task) {
 	// this next section uses code adapted from XNU's task_deallocate() in osfmk/kern/task.c
 
 	task_lock(&task->xnu_task);
-	if (task->xnu_task.active) {
-		task->xnu_task.active = false;
+	if (__atomic_load_n(&task->xnu_task.active, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&task->xnu_task.active, false, __ATOMIC_RELEASE);
 		ipc_task_disable(&task->xnu_task);
 	}
 	task_unlock(&task->xnu_task);
