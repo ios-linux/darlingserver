@@ -164,6 +164,14 @@ int DarlingServer::Kqchan::setup() {
 	return fds[1];
 };
 
+void DarlingServer::Kqchan::_sendMessage(Message&& message) {
+	if (_socket) {
+		_outbox.pushOrSend(std::move(message), _socket->fd());
+	} else {
+		_outbox.push(std::move(message));
+	}
+};
+
 void DarlingServer::Kqchan::_sendQueued() {
 	std::unique_lock lock(_sendingMutex);
 
@@ -171,14 +179,16 @@ void DarlingServer::Kqchan::_sendQueued() {
 		_canSend = _outbox.sendMany(_socket->fd());
 	} while (_canSend && !_outbox.empty());
 
-	int retryMs = _outbox.retryTimeoutMs();
+	if (!_canSend) {
+		int retryMs = _outbox.retryTimeoutMs();
 
-	if (retryMs >= 0) {
-		try {
-			_armSendRetry(retryMs);
-		} catch (const std::exception& e) {
-			// nothing else wakes us for these errors; the next message pushed or writable event still sends the outbox
-			kqchanLog.error() << *this << ": Cannot arm the send retry timer (" << e.what() << "); queued messages wait for the next send" << kqchanLog.endLog;
+		if (retryMs >= 0) {
+			try {
+				_armSendRetry(retryMs);
+			} catch (const std::exception& e) {
+				// nothing else wakes us for these errors; the next message pushed or writable event still sends the outbox
+				kqchanLog.error() << *this << ": Cannot arm the send retry timer (" << e.what() << "); queued messages wait for the next send" << kqchanLog.endLog;
+			}
 		}
 	}
 };
@@ -253,18 +263,25 @@ void DarlingServer::Kqchan::_stopMonitoring(std::shared_ptr<Monitor> socketMonit
 
 void DarlingServer::Kqchan::_sendNotification() {
 	x86sim_rpcstat_slot(502);
+	const bool debugLog = kqchanLog.enabled(Log::Type::Debug);
 	std::unique_lock lock(_notificationMutex);
 
-	kqchanLog.debug() << *this << ": received request to send notification" << kqchanLog.endLog;
+	if (debugLog) {
+		kqchanLog.debug() << *this << ": received request to send notification" << kqchanLog.endLog;
+	}
 
 	if (!_canSendNotification) {
 		// we've already sent our peer a notification that they haven't acknowledged yet;
 		// let's not send another and needlessly clog up the socket
-		kqchanLog.debug() << *this << ": earlier notification has not yet been acknowledged; not sending another notification" << kqchanLog.endLog;
+		if (debugLog) {
+			kqchanLog.debug() << *this << ": earlier notification has not yet been acknowledged; not sending another notification" << kqchanLog.endLog;
+		}
 		return;
 	}
 
-	kqchanLog.debug() << *this << ": sending notification " << _notificationCount << kqchanLog.endLog;
+	if (debugLog) {
+		kqchanLog.debug() << *this << ": sending notification " << _notificationCount << kqchanLog.endLog;
+	}
 
 	// now that we're sending the notification, we shouldn't send another one until our peer acknowledges this one
 	_canSendNotification = false;
@@ -280,7 +297,7 @@ void DarlingServer::Kqchan::_sendNotification() {
 		_deferredNotification = std::move(msg);
 	} else {
 		lock.unlock(); // the outbox has its own lock
-		_outbox.push(std::move(msg));
+		_sendMessage(std::move(msg));
 	}
 };
 
@@ -294,7 +311,7 @@ void DarlingServer::Kqchan::_sendDeferredNotification() {
 		_deferredNotification = std::nullopt;
 
 		lock.unlock(); // the outbox has its own lock
-		_outbox.push(std::move(notification));
+		_sendMessage(std::move(notification));
 	}
 };
 
@@ -483,7 +500,7 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 
 		kqchanMachPortLog.debug() << *self << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog;
 
-		self->_outbox.push(std::move(msg));
+		self->_sendMessage(std::move(msg));
 
 		// now let's send any deferred notifications we might have
 		self->_sendDeferredNotification();
@@ -547,7 +564,7 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 			}
 		}
 
-		self->_outbox.push(std::move(msg));
+		self->_sendMessage(std::move(msg));
 
 		self->_finishMemoryOperation(reopen, awaitRead);
 	});
@@ -593,7 +610,7 @@ void DarlingServer::Kqchan::MachPort::_detach() {
 		auto detachReply = reinterpret_cast<dserver_kqchan_reply_mach_port_detach_t*>(msg.data().data());
 		detachReply->header.number = dserver_kqchan_msgnum_mach_port_detach;
 		detachReply->header.code = 0;
-		_outbox.push(std::move(msg));
+		_sendMessage(std::move(msg));
 	}
 };
 
@@ -624,7 +641,7 @@ void DarlingServer::Kqchan::MachPort::_finishMemoryOperation(bool reopen, bool a
 		auto detachReply = reinterpret_cast<dserver_kqchan_reply_mach_port_detach_t*>(msg.data().data());
 		detachReply->header.number = dserver_kqchan_msgnum_mach_port_detach;
 		detachReply->header.code = 0;
-		_outbox.push(std::move(msg));
+		_sendMessage(std::move(msg));
 	}
 
 	// a message may have arrived while notifications were held back
@@ -654,7 +671,7 @@ void DarlingServer::Kqchan::MachPort::_notify() {
 		notification->header.number = dserver_kqchan_msgnum_notification;
 		notification->header.pid = 0;
 		notification->header.tid = 0;
-		_outbox.push(std::move(msg));
+		_sendMessage(std::move(msg));
 		return;
 	}
 
@@ -797,8 +814,10 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 
 	if (send) {
 		event->sequence = sequence;
-		kqchanMachPortLog.debug() << *this << ": sending event " << sequence << " of kind " << event->kind << kqchanMachPortLog.endLog;
-		_outbox.push(std::move(msg));
+		if (kqchanMachPortLog.enabled(Log::Type::Debug)) {
+			kqchanMachPortLog.debug() << *this << ": sending event " << sequence << " of kind " << event->kind << kqchanMachPortLog.endLog;
+		}
+		_sendMessage(std::move(msg));
 	}
 
 	_finishMemoryOperation(reopen, awaitRead);
@@ -936,7 +955,7 @@ void DarlingServer::Kqchan::Process::_modify(uint32_t flags) {
 	kqchanProcLog.debug() << *this << ": Sending modification reply/acknowledgement" << kqchanProcLog.endLog;
 
 	lock.unlock(); // the outbox has its own lock
-	_outbox.push(std::move(msg));
+	_sendMessage(std::move(msg));
 };
 
 void DarlingServer::Kqchan::Process::_read() {
@@ -1039,7 +1058,7 @@ void DarlingServer::Kqchan::Process::_read() {
 		}
 	}
 
-	_outbox.push(std::move(msg));
+	_sendMessage(std::move(msg));
 
 	// now let's send any deferred notifications we might have
 	_sendDeferredNotification();

@@ -50,6 +50,7 @@
 static DarlingServer::Server* sharedInstancePointer = nullptr;
 static DarlingServer::Log serverLog("server");
 static DarlingServer::Log codeSigningLog("codesign");
+static thread_local bool runningInline = false;
 
 struct DTapeHooks {
 	static void dtape_hook_thread_suspend(void* thread_context, dtape_thread_continuation_callback_f continuationCallback, void* continuationContext, libsimple_lock_t* unlockMe) {
@@ -116,11 +117,12 @@ struct DTapeHooks {
 
 		std::unique_lock lock(server._timerLock);
 
-		if (!override && server._currentTimerDeadline != 0 && deadline_ns >= server._currentTimerDeadline) {
+		const uint64_t curDeadline = server._currentTimerDeadline.load(std::memory_order_relaxed);
+		if (!override && curDeadline != 0 && deadline_ns >= curDeadline) {
 			return;
 		}
 
-		server._currentTimerDeadline = deadline_ns;
+		server._currentTimerDeadline.store(deadline_ns, std::memory_order_release);
 
 		if (timerfd_settime(server._timerFD, TFD_TIMER_ABSTIME, &newSpec, NULL) < 0) {
 			throw std::system_error(errno, std::generic_category(), "Failed to set timerfd expiration deadline");
@@ -755,6 +757,10 @@ static uint64_t monotonicNs() {
 	#define DSERVER_SPIN_US_DEFAULT 20
 #endif
 
+#ifndef DSERVER_BURST_SPIN_US_DEFAULT
+	#define DSERVER_BURST_SPIN_US_DEFAULT 12
+#endif
+
 // a monitor's callback that throws (a kqchan socket's short message, an unknown number, a thread that has gone) would
 // leave the main loop and end the server: the monitor is dropped instead
 void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what) {
@@ -768,6 +774,7 @@ void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monit
 };
 
 void DarlingServer::Server::start() {
+	_epollThreadId = std::this_thread::get_id();
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
 		unsigned long us = DSERVER_SPIN_US_DEFAULT;
@@ -780,6 +787,18 @@ void DarlingServer::Server::start() {
 		}
 		_spinNs = us * 1000;
 	}
+	{
+		const char* burstSpin = getenv("DSERVER_BURST_SPIN_US");
+		unsigned long us = DSERVER_BURST_SPIN_US_DEFAULT;
+		if (burstSpin && *burstSpin) {
+			char* end = nullptr;
+			unsigned long v = strtoul(burstSpin, &end, 10);
+			if (end && *end == '\0' && v <= 200) {
+				us = v;
+			}
+		}
+		_burstSpinNs = us * 1000;
+	}
 
 	Thread::interruptDisable();
 	dtape_init(&DTapeHooks::dtape_hooks);
@@ -791,18 +810,36 @@ void DarlingServer::Server::start() {
 	// perform dtape initialization that requires a microthread context
 	Thread::kernelSync(dtape_init_in_thread);
 
+	std::deque<Message> incomingBatch;
+	bool hasInboxMessages = false;
+	uint32_t burstStreak = 0;
+	uint64_t lastBurstNs = 0;
+	uint32_t consecutiveSpinBypasses = 0;
+	uint64_t spinBypassStartNs = 0;
+
 	while (true) {
+		bool gotCall = false;
+		size_t batchCount = 0;
+
 		if (_canRead) {
 			_canRead = _inbox.receiveMany(_listenerSocket);
+			hasInboxMessages = true;
+		}
 
-			bool gotCall = false;
-			while (auto msg = _inbox.pop()) {
+		if (hasInboxMessages) {
+			hasInboxMessages = false;
+			_inbox.drainTo(incomingBatch);
+
+			while (!incomingBatch.empty()) {
+				Message msg = std::move(incomingBatch.front());
+				incomingBatch.pop_front();
 				gotCall = true;
+				++batchCount;
 				// TODO: this could be done concurrently
-				auto senderPid = msg->pid();
+				auto senderPid = msg.pid();
 				std::shared_ptr<DarlingServer::Call> call;
 				try {
-					call = DarlingServer::Call::callFromMessage(std::move(*msg));
+					call = DarlingServer::Call::callFromMessage(std::move(msg));
 				} catch (const std::exception& e) {
 					static uint64_t dropped = 0;
 					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
@@ -817,25 +854,11 @@ void DarlingServer::Server::start() {
 			}
 		}
 
-		// x86Sim: inline mode: run the microthreads the messages (and the last wakeup's timers and monitors) made
-		// runnable, here on the epoll thread. Their replies leave from here directly (sendMessage).
-		if (_workQueue.isInline()) {
-			_workQueue.drain();
-		}
-
-		if (_canWrite) {
-			_canWrite = _outbox.sendMany(_listenerSocket);
-			if (!_canWrite) {
-				// the socket is full: watch for room (re-arming re-evaluates it, so room made since the send is seen)
-				_setListenerWriteInterest(true);
-			}
-		}
-
-		// x86Sim: reset and re-arm the eventfd only when it fired or what it should be armed with changed: before, every
-		// loop iteration (every RPC) made an eventfd read and an epoll_ctl even though nothing had written it
-		uint32_t wantWakeup = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
+		// x86Sim (darwinkit#36): reset and re-arm _wakeupFD BEFORE draining inline work and sending replies so
+		// any external thread (e.g. blockingWorkQueue) writing _wakeupFD during or after drain()/sendMany()
+		// cannot have its wakeup eaten before epoll_wait().
+		uint32_t wantWakeup = (_canWrite || _workQueue.isInline()) ? (EPOLLIN | EPOLLONESHOT) : 0;
 		if (_wakeupFired || wantWakeup != _wakeupEvents) {
-			// reset the eventfd by reading from it
 			eventfd_t value;
 			eventfd_read(_wakeupFD, &value);
 
@@ -850,9 +873,92 @@ void DarlingServer::Server::start() {
 			_wakeupFired = false;
 		}
 
+		// x86Sim: inline mode: run the microthreads the messages (and the last wakeup's timers and monitors) made
+		// runnable, here on the epoll thread. Replies batch in _outbox during drain() and flush in one sendmmsg() below.
+		if (_workQueue.isInline()) {
+			struct RunningInlineGuard {
+				bool prev;
+				RunningInlineGuard(): prev(runningInline) { runningInline = true; }
+				~RunningInlineGuard() { runningInline = prev; }
+			} guard;
+			_workQueue.drain();
+		}
+
+		if (_canWrite) {
+			_canWrite = _outbox.sendMany(_listenerSocket);
+			if (!_canWrite) {
+				// the socket is full: watch for room (re-arming re-evaluates it, so room made since the send is seen)
+				_setListenerWriteInterest(true);
+			}
+		}
+
+		// x86Sim: burst-only post-reply poll/micro-spin when unconditional DSERVER_SPIN_US is 0.
+		// Only arms once consecutive RPCs arrive within 60 us (or multi-message batch), capped at 8
+		// consecutive bypasses / 250 us so timers, monitors, and wakeups are never starved.
+		if (gotCall && _spinNs == 0 && _burstSpinNs > 0 && _workQueue.isInline()) {
+			const uint64_t now = monotonicNs();
+			if (batchCount >= 2 || (lastBurstNs != 0 && (now - lastBurstNs) <= 60000ull)) {
+				if (burstStreak < 64) {
+					++burstStreak;
+				}
+			} else {
+				burstStreak = 1;
+			}
+			lastBurstNs = now;
+
+			const uint64_t deadline = _currentTimerDeadline.load(std::memory_order_acquire);
+			const bool timerSafe = (deadline == 0 || now + 50000ull < deadline);
+			const bool bypassAllowed = (consecutiveSpinBypasses < 8) &&
+				(consecutiveSpinBypasses == 0 || (now - spinBypassStartNs) < 250000ull);
+
+			if (burstStreak >= 3 && _canWrite && !_wakeupFired && timerSafe && bypassAllowed) {
+				if (consecutiveSpinBypasses == 0) {
+					spinBypassStartNs = now;
+				}
+				const uint64_t spinUntil = now + _burstSpinNs;
+				bool gotBurst = false;
+				while (true) {
+					_canRead = _inbox.receiveMany(_listenerSocket);
+					if (!_inbox.empty()) {
+						gotBurst = true;
+						break;
+					}
+					if (monotonicNs() >= spinUntil) {
+						break;
+					}
+#if defined(__x86_64__) || defined(__i386__)
+					for (int i = 0; i < 32; i++) {
+						__builtin_ia32_pause();
+					}
+#endif
+				}
+				if (gotBurst) {
+					hasInboxMessages = true;
+					++consecutiveSpinBypasses;
+					continue;
+				}
+			}
+		} else if (!gotCall) {
+			burstStreak = 0;
+		}
+
+		// If _canWrite transitioned to false above in non-inline mode, disarm _wakeupFD so we don't spin on wakeups.
+		uint32_t postWakeup = (_canWrite || _workQueue.isInline()) ? (EPOLLIN | EPOLLONESHOT) : 0;
+		if (postWakeup != _wakeupEvents) {
+			struct epoll_event settings;
+			settings.data.ptr = &_wakeupFD;
+			settings.events = postWakeup;
+
+			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
+				throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
+			}
+			_wakeupEvents = postWakeup;
+		}
+
 		struct epoll_event events[16];
 
-		// x86Sim: right after a call, look again without sleeping (see _spinNs)
+		// x86Sim: right after a call, look again without sleeping (see _spinNs); never block if _canRead is still set
+		const bool mustNotBlock = _canRead;
 		const bool spinning = _spinNs && (monotonicNs() - _lastCallNs) < _spinNs;
 
 		// While the main loop believes the socket is full it waits for an EPOLLOUT edge, which is not promised after
@@ -864,14 +970,19 @@ void DarlingServer::Server::start() {
 			sendRetryMs = unwritableRetryMs;
 		}
 
-		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
+		int ret = epoll_wait(_epollFD, events, 16, (spinning || mustNotBlock) ? 0 : sendRetryMs);
+		consecutiveSpinBypasses = 0;
 
-		if (!spinning && sendRetryMs >= 0) {
+		if (!spinning && !mustNotBlock && sendRetryMs >= 0) {
 			// retry on every wake-up, not only on a timeout: other events can come more often than the retry time
 			_canWrite = true;
 			if (ret == 0) {
 				continue;
 			}
+		}
+
+		if (ret == 0 && mustNotBlock) {
+			continue;
 		}
 
 		if (ret == 0 && spinning) {
@@ -929,7 +1040,7 @@ void DarlingServer::Server::start() {
 
 				// the timerfd is disarmed now, so forget its deadline: otherwise, until dtape_timer_fired() re-arms it, every
 				// arm for a later deadline is skipped, and a timer callout that waits (e.g. for a lock) delays them all
-				_currentTimerDeadline = 0;
+				_currentTimerDeadline.store(0, std::memory_order_release);
 
 				// we're done handling the timerfd;
 				// we don't need to lock anymore (and the following call might need to arm the timer again)
@@ -1052,6 +1163,9 @@ void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
 		return;
 	}
 	_workQueue.push(thread);
+	if (_workQueue.isInline() && std::this_thread::get_id() != _epollThreadId) {
+		eventfd_write(_wakeupFD, 1);
+	}
 };
 
 static void reserveMonitorSlot(std::vector<std::shared_ptr<DarlingServer::Monitor>>& monitors) {
@@ -1209,9 +1323,18 @@ void DarlingServer::Server::_setListenerWriteInterest(bool interested) {
 	_listenerWriteInterest = interested;
 };
 
-// A reply leaves from the replying thread (the worker), saving the epoll thread a wakeup; when the outbox has messages
-// waiting, or the socket is full, it's queued for the epoll thread as before. Measured with one worker
-// (DSERVER_SINGLE_THREADED): with many, each worker holds the outbox lock across its own send.
+// A reply leaves from the replying thread (the worker), saving the epoll thread a wakeup; when running inline
+// inside Server::start()'s _workQueue.drain(), replies defer into _outbox and flush together in one sendmmsg()
+// right after drain() (or every 16 replies during a large drain).
 void DarlingServer::Server::sendMessage(Message&& message) {
+	if (runningInline) {
+		if (_outbox.pushDeferred(std::move(message)) >= 16 && _canWrite) {
+			_canWrite = _outbox.sendMany(_listenerSocket);
+			if (!_canWrite) {
+				_setListenerWriteInterest(true);
+			}
+		}
+		return;
+	}
 	_outbox.pushOrSend(std::move(message), _listenerSocket);
 };

@@ -405,8 +405,9 @@ void dtape_memory_sweep_tick(void) {
 	vm_map_t map = sweep_cursor ? sweep_cursor : all_maps;
 	if (map) {
 		sweep_cursor = map->all_next;
-		// a task whose last reference is gone is being destroyed: its map leaves the list in a moment
-		if (map->dtape_task && os_ref_retain_try(&map->dtape_task->xnu_task.ref_count)) {
+		// Skip already-dying tasks (active == false) so we never borrow a task whose
+		// ipc_importance_disconnect_task() is already tearing it down (darwinkit#36).
+		if (map->dtape_task && __atomic_load_n(&map->dtape_task->xnu_task.active, __ATOMIC_ACQUIRE) && os_ref_retain_try(&map->dtape_task->xnu_task.ref_count)) {
 			task = map->dtape_task;
 		}
 	}
@@ -546,7 +547,7 @@ void* zalloc_permanent(vm_size_t size, vm_offset_t align_mask) {
 		return memory;
 	}
 
-	memset(memory, 0, sizeof(size));
+	memset(memory, 0, size);
 	return memory;
 };
 
@@ -869,6 +870,9 @@ kern_return_t vm_map_remove(vm_map_t map, vm_map_offset_t start, vm_map_offset_t
 };
 
 kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach_vm_size_t size, int flags, vm_tag_t tag) {
+	if (map == VM_MAP_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
 	if (map == kernel_map) {
 		vm_offset_t tmp;
 		kern_return_t kr = kernel_memory_allocate(map, &tmp, size, VM_MAP_PAGE_MASK(map), flags, tag);
@@ -1024,6 +1028,9 @@ static kern_return_t x86sim_make_memory_entry(vm_map_t target_map, memory_object
 			return KERN_RESOURCE_SHORTAGE;
 		}
 	} else {
+		if (target_map == VM_MAP_NULL) {
+			return KERN_INVALID_ARGUMENT;
+		}
 		// an existing range of target_map, starting at `offset`
 		uintptr_t start = mach_vm_trunc_page(offset);
 		uintptr_t end = mach_vm_round_page(offset + *size);
@@ -1799,6 +1806,9 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
 	return kr;
 };
 static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t initial_size, mach_vm_offset_t mask, int flags, ipc_port_t port, vm_object_offset_t offset, boolean_t copy, vm_prot_t cur_protection, vm_prot_t max_protection, vm_inherit_t inheritance) {
+	if (target_map == VM_MAP_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
 	// x86Sim: was a stub that returned success without mapping anything
 	int prot = 0;
 	dtape_memory_flags_t memflags = 0;
@@ -1986,10 +1996,18 @@ kern_return_t mach_vm_page_range_query(vm_map_t map, mach_vm_offset_t address, m
 	if (!dispositions_count) return KERN_INVALID_ARGUMENT;
 	mach_vm_size_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
 	if (pages > *dispositions_count) pages = *dispositions_count;
-	int present = 0x1; // VM_PAGE_QUERY_PAGE_PRESENT
-	for (mach_vm_size_t i = 0; i < pages; i++) {
-		if ((copyout)(&present, dispositions_addr + i * sizeof(int), sizeof(int)) != 0)
+	// Batch copyout in 512-page (2 KiB) chunks instead of 1 process_vm_writev syscall per page (darwinkit#36).
+	int chunk[512];
+	for (size_t j = 0; j < 512; j++) {
+		chunk[j] = 0x1; // VM_PAGE_QUERY_PAGE_PRESENT
+	}
+	mach_vm_size_t done = 0;
+	while (done < pages) {
+		mach_vm_size_t n = pages - done;
+		if (n > 512) n = 512;
+		if ((copyout)(chunk, dispositions_addr + done * sizeof(int), n * sizeof(int)) != 0)
 			return KERN_INVALID_ADDRESS;
+		done += n;
 	}
 	*dispositions_count = pages;
 	return KERN_SUCCESS;
@@ -3138,6 +3156,7 @@ convert_port_entry_to_map(
 				mach_destroy_memory_entry(port);
 				break;
 			} else {
+				ip_unlock(port);
 				return VM_MAP_NULL;
 			}
 		}

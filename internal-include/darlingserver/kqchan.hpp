@@ -61,6 +61,7 @@ namespace DarlingServer {
 
 		void _sendNotification();
 		void _sendDeferredNotification();
+		void _sendMessage(Message&& message);
 
 		/**
 		 * Sends the outbox until it is empty or the socket refuses a message. When the socket refused with ENOBUFS

@@ -203,7 +203,7 @@ namespace DarlingServer {
 		std::string _executablePath;
 		std::array<uint8_t, 16> _executableUuid = {};
 		uint32_t _executablePlatform = 0;
-		bool _dead = false;
+		std::atomic<bool> _dead{false};
 		std::shared_ptr<Process> _selfReference = nullptr;
 		std::vector<uint32_t> _groups;
 
