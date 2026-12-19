@@ -40,16 +40,18 @@ namespace {
 	constexpr size_t kMaxPooledBufferCapacity = 4096;
 	constexpr size_t kMaxPooledBuffers = 64;
 
-	thread_local bool tlsBufferPoolAlive = false;
+	thread_local bool tlsBufferPoolDestroyed = false;
 
 	struct ThreadLocalBufferPool {
 		std::vector<std::vector<uint8_t>> buffers;
-		ThreadLocalBufferPool() {
-			buffers.reserve(kMaxPooledBuffers);
-			tlsBufferPoolAlive = true;
+		ThreadLocalBufferPool() noexcept {
+			try {
+				buffers.reserve(kMaxPooledBuffers);
+			} catch (...) {
+			}
 		}
 		~ThreadLocalBufferPool() {
-			tlsBufferPoolAlive = false;
+			tlsBufferPoolDestroyed = true;
 		}
 	};
 
@@ -130,7 +132,7 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
 	static_assert(kInlineControlCapacity >= CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(sizeof(int) * 4));
 
 	// allocate (or recycle) the data buffer first: if that throws, the destructor does not run and would not free a heap control buffer
-	if (tlsBufferPoolAlive && bufferSpace <= kMaxPooledBufferCapacity && !tlsBufferPool.buffers.empty()) {
+	if (!tlsBufferPoolDestroyed && bufferSpace <= kMaxPooledBufferCapacity && !tlsBufferPool.buffers.empty()) {
 		size_t pick = tlsBufferPool.buffers.size() - 1;
 		if (tlsBufferPool.buffers[pick].capacity() < bufferSpace) {
 			for (size_t i = pick; i > 0; --i) {
@@ -239,7 +241,7 @@ void DarlingServer::Message::_cleanupSelf() {
 		_header.msg_control = nullptr;
 		_header.msg_controllen = 0;
 	}
-	if (tlsBufferPoolAlive &&
+	if (!tlsBufferPoolDestroyed &&
 		_buffer.capacity() >= kMinPooledBufferCapacity &&
 		_buffer.capacity() <= kMaxPooledBufferCapacity &&
 		tlsBufferPool.buffers.size() < kMaxPooledBuffers &&

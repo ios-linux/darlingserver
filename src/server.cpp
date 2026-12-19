@@ -970,15 +970,17 @@ void DarlingServer::Server::start() {
 			sendRetryMs = unwritableRetryMs;
 		}
 
+		uint64_t retryNow = 0;
 		if (sendRetryMs >= 0) {
-			const uint64_t now = monotonicNs();
+			retryNow = monotonicNs();
 			const uint64_t retryDelayNs = static_cast<uint64_t>(sendRetryMs) * 1000000ull;
 			if (nextWriteRetryNs == 0) {
-				nextWriteRetryNs = now + retryDelayNs;
-			} else if (now >= nextWriteRetryNs) {
+				nextWriteRetryNs = retryNow + retryDelayNs;
+			} else if (retryNow >= nextWriteRetryNs) {
 				// Retry deadline elapsed even under sustained _canRead / spinning: force a send retry next pass.
 				_canWrite = true;
 				nextWriteRetryNs = 0;
+				consecutiveSpinBypasses = 0;
 				continue;
 			}
 		} else {
@@ -989,10 +991,9 @@ void DarlingServer::Server::start() {
 		if (spinning || mustNotBlock) {
 			waitTimeoutMs = 0;
 		} else if (sendRetryMs >= 0) {
-			const uint64_t now = monotonicNs();
-			waitTimeoutMs = (now >= nextWriteRetryNs)
+			waitTimeoutMs = (retryNow >= nextWriteRetryNs)
 				? 0
-				: std::max(1, static_cast<int>((nextWriteRetryNs - now + 999999ull) / 1000000ull));
+				: std::max(1, static_cast<int>((nextWriteRetryNs - retryNow + 999999ull) / 1000000ull));
 		}
 
 		int ret = epoll_wait(_epollFD, events, 16, waitTimeoutMs);
