@@ -58,7 +58,9 @@ inline void libsimple_lock_unlock(libsimple_lock_t* lock) {
 
 namespace DarlingServer {
 struct Log {
+	enum class Type { Debug = 1, Info = 2, Warning = 3, Error = 4 };
 	int endLog = 0;
+	bool enabled(Type) const { return true; }
 	Log& debug() { return *this; }
 	Log& warning() { return *this; }
 	Log& error() { return *this; }

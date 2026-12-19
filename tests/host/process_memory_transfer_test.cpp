@@ -11,7 +11,9 @@
 
 namespace DarlingServer {
 struct Log {
+	enum class Type { Debug = 1, Info = 2, Warning = 3, Error = 4 };
 	explicit Log(const char*) {}
+	bool enabled(Type) const { return true; }
 	Log& error() { return *this; }
 	Log& debug() { return *this; }
 	template<typename T> Log& operator<<(const T&) { return *this; }
